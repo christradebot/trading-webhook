@@ -32,6 +32,27 @@ TWO ENTRY MODES
    warns once at entry rather than screaming every cycle — but the
    exposure is real and belongs to whoever is awake.
 
+POSITION SIZING (1 Dec)
+-----------------------
+Risk-based sizing is gone. The size is now a PERCENTAGE OF ACCOUNT EQUITY,
+chosen in the Pine script's Inputs tab (dropdown) and sent in every entry as
+"size_pct":
+
+    qty = floor( min(equity * size_pct / 100, buying_power * 0.98) / entry_limit )
+
+The stop distance no longer has any say in the size. A wider stop therefore
+means a bigger loss in dollars at the same size_pct — that is the trade-off
+of this model, and the only brakes left are the size_pct itself, the
+MAX_POSITION_PCT ceiling, and buying power.
+
+A payload with no usable size_pct (an alert built from an older script, or a
+value outside 0-100) is sized at DEFAULT_SIZE_PCT and says so in the log.
+TradingView alerts freeze their inputs when created, so changing the dropdown
+in the script does NOT change a running alert — recreate the alert.
+
+An ADD buys ADD_SIZE_FRACTION of the normal size (the same size_pct), capped
+so the COMBINED position never exceeds MAX_POSITION_PCT of equity.
+
 ENTRY-BAR VOLUME FLOOR (22-26 Oct)
 ----------------------------------
 The Pine scripts have a minimum-volume gate on the reclaim bar. A TradingView
@@ -243,55 +264,26 @@ PREMARKET_WINDOW_END = os.getenv("PREMARKET_WINDOW_END", "09:29")
 MAX_CONCURRENT_POSITIONS = int(os.getenv("MAX_CONCURRENT_POSITIONS", "1"))
 
 # ============================================================
-# POSITION SIZING
+# POSITION SIZING — % OF ACCOUNT EQUITY (1 Dec)
 #
-# RISK-BASED, not equity-fraction. This is the 28 Sep change and it is the
-# single most consequential setting in the file.
+# This replaces the 28 Sep RISK-BASED sizing. The Pine script's dropdown
+# (10 / 25 / 50 / 75 / 100 %) arrives as "size_pct" in every entry payload and
+# the position is that share of EQUITY, bounded by buying power:
 #
-# The old behaviour threw a fixed fraction of the account at every entry:
-#   qty = equity * 0.98 / entry
-# The position was always the whole account, so the LOSS was whatever the
-# stop distance happened to be. A 2.5% stop cost 2.5% of everything; a 12%
-# stop cost 12%. The market set the stop distance, so the market set the
-# risk. Live examples on a $1,000 account, all ~98% deployed:
-#   GCTK  2.83 / stop 2.76  (2.5%)  346 sh = $979
-#   IPDN  6.41 / stop 6.14  (4.2%)  152 sh = $975  -> lost $38 = 3.8% of account
-#   WETO  1.82 / stop 1.72  (5.5%)  519 sh = $945
+#   qty = floor( min(equity * size_pct/100, buying_power * 0.98) / entry_limit )
 #
-# Now the operator sets what a loss costs and the size follows:
-#   qty = (equity * RISK_PCT/100) / (entry - stop_reference)
-# At 1% risk IPDN is 37 shares and costs $10 instead of $38. Three losers in
-# a row is 3% of the account rather than 12%.
+# What that means in practice: the stop distance no longer shapes the size, so
+# the dollar loss on a stopped-out trade is  size_pct x stop distance.  At 50%
+# size and a ~7% stop that is ~3.5% of the account per loss; at 100% it is ~7%.
+# An ADD (below) can double the exposure. Pick the dropdown with that in mind.
 #
-# TWO INDEPENDENT BRAKES. The formula alone hands you an enormous position
-# when the stop is very tight (GCTK's 2.5% stop wants 40% of the account),
-# and if that one gaps through the stop the realised loss is far more than
-# RISK_PCT. So the notional is capped as well. Whichever is smaller wins.
-RISK_SIZING = os.getenv("RISK_SIZING", "True") == "True"
+# DEFAULT_SIZE_PCT is used ONLY when a payload arrives with no usable
+# size_pct (an alert built from an older script). It is deliberately modest.
+DEFAULT_SIZE_PCT = float(os.getenv("DEFAULT_SIZE_PCT", "25.0"))
 
-# Brake 1 — what a loss is allowed to cost, as a % of EQUITY.
-RISK_PCT = float(os.getenv("RISK_PCT", "1.0"))
-
-# Premarket carries a lower number on purpose. Those positions have NO
-# resting stop (Alpaca refuses them outside regular hours), the exit is
-# performed by hand, and premarket fills are thin and wide — so the realised
-# loss is routinely worse than the reference distance implies. In regular
-# hours a bad outcome is bounded by an order at the exchange; premarket it is
-# bounded by whether the operator is awake.
-MANUAL_RISK_PCT = float(os.getenv("MANUAL_RISK_PCT", "0.75"))
-
-# Brake 2 — the most of the account that may sit in one position, whatever
-# the risk maths asks for.
-MAX_POSITION_PCT = float(os.getenv("MAX_POSITION_PCT", "25.0"))
-MANUAL_MAX_POSITION_PCT = float(os.getenv("MANUAL_MAX_POSITION_PCT", "20.0"))
-
-# FALLBACK ONLY. Used when RISK_SIZING is off, or when a payload arrives
-# without a usable stop reference (an older script, or a stop_ref that is not
-# below the entry). Risk sizing needs a stop distance; with none available the
-# bot has no choice but a flat fraction, so these are deliberately modest
-# rather than the old near-full-size values.
-EQUITY_FRACTION = float(os.getenv("EQUITY_FRACTION", "0.98"))
-MANUAL_EQUITY_FRACTION = float(os.getenv("MANUAL_EQUITY_FRACTION", "0.25"))
+# The most of the account that may sit in one position, whatever the dropdown
+# says and INCLUDING an add. 100 means "no ceiling beyond buying power".
+MAX_POSITION_PCT = float(os.getenv("MAX_POSITION_PCT", "100.0"))
 
 # Manual entries carry no stop, so this cap cannot protect them. It only
 # applies to bracket entries, where a stop price is actually supplied.
@@ -332,10 +324,10 @@ MIN_STOP_GAP = float(os.getenv("MIN_STOP_GAP", "0.01"))
 #   - add flagged but NO position (the script thought it was in a trade that is not real) -> handled as a NORMAL entry
 #   - add flagged, position open, not yet added                                          -> ADD
 #   - add flagged, position open, already added                                          -> refused (ADD_ALREADY)
-# The add is a plain limit BUY for ADD_SIZE_FRACTION of the normal risk-based size, capped so the COMBINED position
-# never exceeds the route's position cap. On the bracket route it is protected afterwards with its own OCO (target +
-# stop) for just the added shares, so the original bracket and the add together reserve exactly the position.
-# Anything other than a clean fill of the add leaves the original position exactly as it was.
+# The add is a plain limit BUY for ADD_SIZE_FRACTION of the normal size (the same size_pct as the entry), capped so
+# the COMBINED position never exceeds MAX_POSITION_PCT of equity. On the bracket route it is protected afterwards
+# with its own OCO (target + stop) for just the added shares, so the original bracket and the add together reserve
+# exactly the position. Anything other than a clean fill of the add leaves the original position exactly as it was.
 ADD_ENABLED = os.getenv("ADD_ENABLED", "True") == "True"
 ADD_SIZE_FRACTION = float(os.getenv("ADD_SIZE_FRACTION", "1.0"))
 ADD_FILL_TIMEOUT = int(os.getenv("ADD_FILL_TIMEOUT", "120"))
@@ -424,8 +416,7 @@ DEFAULT_SIGNAL_TAG = os.getenv("DEFAULT_SIGNAL_TAG", "UNTAGGED")
 #     rejected outright, which the premarket path cannot do.
 #   - A take_profit is MANDATORY. take_profit=0 is rejected as TP_NOT_SET, so
 #     every ticker's target must be set on the RTH chart or nothing trades.
-#   - Sizing is RISK_PCT / MAX_POSITION_PCT (1.0% / 25%), not the premarket
-#     pair (0.75% / 20%), so these positions are larger.
+#   - Sizing is the script's size_pct dropdown on both routes.
 # RETEST added 30 Sep for the new 1m retest script. Prefix match, so it covers
 # RETEST_1, RETEST_5 and anything else that timeframe suffix produces.
 # NOTE: this is only the FALLBACK. If MANUAL_SIGNALS is set as an env var in
@@ -458,9 +449,8 @@ BRACKET_SIGNALS = [t.strip().upper() for t in os.getenv(
 # with a real stop_loss, routed to brackets, and was refused twice.
 #
 # With this ON, any entry arriving inside the premarket window is handled as
-# manual whatever the payload says, and the stop_loss it carried becomes the
-# stop_ref that sizes the position — which is the only use it could have had.
-# Turn it off and premarket scripts must send "managed":"manual" themselves.
+# manual whatever the payload says. Turn it off and premarket scripts must send
+# "managed":"manual" themselves.
 PREMARKET_FORCE_MANUAL = os.getenv("PREMARKET_FORCE_MANUAL", "True") == "True"
 
 
@@ -783,65 +773,48 @@ def round_tick(price):
     return round(round(price / tick) * tick, 4)
 
 
-def size_position(entry_limit, risk_ref, manual_mode, buying_power, equity):
-    """How many shares to buy.
+def size_position(entry_limit, size_pct, buying_power, equity):
+    """How many shares to buy: a percentage of account EQUITY.
 
     Returns (qty, note) where note is a one-line explanation for the log, so
-    the reasoning behind every size is recoverable afterwards instead of
-    having to be reconstructed from the fill.
+    the reasoning behind every size is recoverable afterwards.
 
-    risk_ref is the price the loss is measured to:
-      bracket  -> stop_loss, the order actually resting at the exchange
-      manual   -> stop_ref, the signal candle's low sent by the Pine script
-                  purely for this calculation. NOTHING is submitted at that
-                  price — Alpaca refuses stops premarket. It is the level the
-                  operator has decided to defend by hand.
+    size_pct is whatever the Pine script's dropdown sent. Missing, malformed,
+    zero/negative or over 100 -> DEFAULT_SIZE_PCT, and the note says so. The
+    result is always clamped by MAX_POSITION_PCT and by 98% of buying power, so
+    it can never ask the broker for more than the account can pay for.
 
-    Falls back to the flat fraction when risk sizing is off or risk_ref is
-    unusable. It never returns a size larger than the fallback would have,
-    and never one that exceeds available buying power.
+    The stop distance plays no part in the size. A wider stop is a bigger dollar
+    loss at the same size_pct.
     """
-    # The most that may be committed regardless of the risk maths: the
-    # notional cap, and whatever buying power actually exists.
-    max_pos_pct = MANUAL_MAX_POSITION_PCT if manual_mode else MAX_POSITION_PCT
-    fraction = MANUAL_EQUITY_FRACTION if manual_mode else EQUITY_FRACTION
+    pct = None
+    try:
+        pct = float(size_pct)
+    except (TypeError, ValueError):
+        pct = None
 
+    if pct is not None and 0 < pct <= 100:
+        source = "payload"
+    else:
+        source = f"DEFAULT — payload size_pct was {size_pct!r} (alert built from an older script?)"
+        pct = DEFAULT_SIZE_PCT
+
+    pct_applied = min(pct, MAX_POSITION_PCT)
+    capped_note = "" if pct_applied == pct else f" (clamped from {pct:g}% by MAX_POSITION_PCT)"
+
+    if entry_limit <= 0:
+        return 0, f"entry_limit {entry_limit} is not positive"
+
+    target_value = equity * (pct_applied / 100.0)
     bp_ceiling = buying_power * 0.98
-    risk_pct = MANUAL_RISK_PCT if manual_mode else RISK_PCT
+    cap_value = min(target_value, bp_ceiling)
+    qty = int(cap_value // entry_limit)
+    binding = "buying power" if bp_ceiling < target_value else f"{pct_applied:g}% of equity"
 
-    usable_ref = (
-        risk_ref is not None
-        and risk_ref > 0
-        and risk_ref < entry_limit
-    )
-
-    if RISK_SIZING and usable_ref:
-        per_share = entry_limit - risk_ref
-        risk_dollars = equity * (risk_pct / 100.0)
-        qty_risk = int(risk_dollars // per_share)
-
-        cap_value = min(equity * (max_pos_pct / 100.0), bp_ceiling)
-        qty_cap = int(cap_value // entry_limit)
-
-        qty = min(qty_risk, qty_cap)
-        binding = "risk" if qty_risk <= qty_cap else f"{max_pos_pct:.0f}% position cap"
-        stop_dist_pct = (per_share / entry_limit) * 100
-        note = (
-            f"risk-sized: {risk_pct:.2f}% of ${equity:.2f} = ${risk_dollars:.2f} at risk, "
-            f"stop ref {risk_ref} ({stop_dist_pct:.2f}% away = ${per_share:.4f}/share) -> "
-            f"{qty_risk} sh; cap {qty_cap} sh; binding constraint: {binding}"
-        )
-        return qty, note
-
-    # Fallback. No stop reference, so risk cannot be bounded — only exposure.
-    allocation = min(buying_power * fraction, bp_ceiling)
-    if MAX_CONCURRENT_POSITIONS > 1:
-        allocation = min(allocation, (equity * fraction) / MAX_CONCURRENT_POSITIONS)
-    qty = int(allocation // entry_limit)
-    why = "RISK_SIZING off" if not RISK_SIZING else "no usable stop reference in payload"
     note = (
-        f"FLAT-FRACTION fallback ({why}): fraction={fraction} of bp ${buying_power:.2f} "
-        f"= ${allocation:.2f} -> {qty} sh. Loss on this position is NOT bounded by RISK_PCT."
+        f"%-of-account: {pct_applied:g}% of ${equity:.2f} = ${target_value:.2f} "
+        f"[size_pct source: {source}]{capped_note}; bp ceiling ${bp_ceiling:.2f}; "
+        f"-> {qty} sh @ {entry_limit}; binding constraint: {binding}"
     )
     return qty, note
 
@@ -1750,24 +1723,16 @@ def log_startup_config():
         f"min_stop_gap=${MIN_STOP_GAP:.2f} | orders_heartbeat={ORDERS_HEARTBEAT_SECONDS}s | "
         f"default_signal_tag={DEFAULT_SIGNAL_TAG}"
     )
-    if RISK_SIZING:
-        logger.info(
-            f"[CONFIG] sizing=RISK-BASED | RTH risk={RISK_PCT}% of equity, position cap "
-            f"{MAX_POSITION_PCT}% | premarket risk={MANUAL_RISK_PCT}% of equity, position cap "
-            f"{MANUAL_MAX_POSITION_PCT}% | qty = (equity x risk%) / (entry - stop reference), "
-            f"whichever is smaller against the cap"
-        )
-        logger.info(
-            f"[CONFIG] sizing fallback when no stop reference is supplied: flat "
-            f"{EQUITY_FRACTION} of bp (RTH) / {MANUAL_EQUITY_FRACTION} (premarket). "
-            f"Risk is NOT bounded on a fallback-sized position."
-        )
-    else:
-        logger.info(
-            f"[CONFIG] sizing=FLAT FRACTION (RISK_SIZING off) — equity_fraction={EQUITY_FRACTION} "
-            f"manual_fraction={MANUAL_EQUITY_FRACTION}. The loss on each trade is whatever the "
-            f"stop distance happens to be."
-        )
+    logger.info(
+        f"[CONFIG] sizing=% OF ACCOUNT EQUITY | size_pct comes from the Pine script's dropdown in every entry | "
+        f"position ceiling {MAX_POSITION_PCT:g}% of equity (includes an add) | qty = "
+        f"min(equity x size_pct, 98% of buying power) / entry_limit | the stop distance does NOT "
+        f"change the size, so the dollar loss at a stop is size_pct x stop distance"
+    )
+    logger.info(
+        f"[CONFIG] sizing fallback: an entry with no usable size_pct (an alert built from an older script) "
+        f"is sized at DEFAULT_SIZE_PCT={DEFAULT_SIZE_PCT:g}% and logged as such."
+    )
     logger.info(
         f"[CONFIG] signals allowed — manual/premarket: {', '.join(MANUAL_SIGNALS)} | "
         f"bracket/RTH: {', '.join(BRACKET_SIGNALS)}. Anything else is rejected as "
@@ -1784,8 +1749,7 @@ def log_startup_config():
         f"[CONFIG] premarket routing: "
         f"{'FORCED MANUAL' if PREMARKET_FORCE_MANUAL else 'payload decides'} — an entry inside "
         f"{PREMARKET_WINDOW_START}-{PREMARKET_WINDOW_END} ET is handled as manual whatever legs it "
-        f"carries, because Alpaca cannot bracket before 09:30. Any stop_loss it sent becomes "
-        f"stop_ref for sizing."
+        f"carries, because Alpaca cannot bracket before 09:30."
     )
     logger.info(
         f"[CONFIG] exit/stop_update ownership check: "
@@ -1830,7 +1794,7 @@ def log_startup_config():
 log_startup_config()
 logger.info(
     f"[CONFIG] add-once: {'ON' if ADD_ENABLED else 'OFF'} — a second buy signal while in a position adds ONCE "
-    f"(size = {ADD_SIZE_FRACTION:g} x normal, capped so the combined position stays inside the position cap). "
+    f"(size = {ADD_SIZE_FRACTION:g} x normal, capped so the combined position stays inside {MAX_POSITION_PCT:g}% of equity). "
     f"An add flagged with no open position is handled as a normal entry. Bracket-route adds are protected by their own "
     f"OCO after the fill (fill timeout {ADD_FILL_TIMEOUT}s)."
 )
@@ -1981,10 +1945,10 @@ def arm_manual_take_profit(symbol, buy_order_id, tp_price, signal_type):
 # ============================================================
 # ADD (scale-in)
 # ============================================================
-def adjust_add_size(qty, position, entry_limit, manual_mode, equity):
-    """Sizes an ADD: ADD_SIZE_FRACTION of the normal size, capped so the combined position stays inside the route's
-    position cap. Returns (qty, note)."""
-    max_pos_pct = MANUAL_MAX_POSITION_PCT if manual_mode else MAX_POSITION_PCT
+def adjust_add_size(qty, position, entry_limit, equity):
+    """Sizes an ADD: ADD_SIZE_FRACTION of the normal size, capped so the combined position stays inside
+    MAX_POSITION_PCT of equity. Returns (qty, note)."""
+    max_pos_pct = MAX_POSITION_PCT
     try:
         existing_qty = abs(int(float(position.qty)))
     except (TypeError, ValueError):
@@ -2254,19 +2218,6 @@ def handle_entry(data, symbol, signal_type, start_time, in_retry=False):
         return reject("MALFORMED", symbol, f"malformed tp/sl values — {e}",
                       http_status=400, sig=signal_type)
 
-    # stop_ref — SIZING ONLY, never submitted as an order.
-    #
-    # A premarket entry cannot carry a stop leg, so stop_loss is 0 and there
-    # is nothing to measure risk against. The PM Pine scripts send the signal
-    # candle's low here instead, which is the level the operator has decided
-    # to defend by hand and therefore the honest denominator for position
-    # size. Absent or malformed, sizing falls back to the flat fraction.
-    try:
-        stop_ref = float(data.get("stop_ref", 0) or 0)
-    except (ValueError, TypeError):
-        logger.warning(f"[SIZE] {symbol} malformed stop_ref in payload — ignoring it")
-        stop_ref = 0.0
-
     # Manual mode: explicitly requested, or implied by both legs being zero.
     managed = str(data.get("managed", "")).lower()
     manual_mode = managed == "manual" or (stop_loss == 0 and take_profit == 0)
@@ -2275,9 +2226,8 @@ def handle_entry(data, symbol, signal_type, start_time, in_retry=False):
     # before 09:30 under any circumstances, so a premarket payload carrying
     # legs is not a request the broker could honour — it is a manual entry
     # written by someone who had not hit that wall yet. Rather than refuse it,
-    # convert it: the stop_loss becomes the stop_ref that sizes the position,
-    # which is the only job it could have done anyway. The take_profit is kept
-    # and still arms a real resting sell limit once the buy fills.
+    # convert it. The take_profit is kept and still arms a real resting sell
+    # limit once the buy fills.
     if PREMARKET_FORCE_MANUAL and not manual_mode and within_premarket_window():
         logger.info(
             f"[ROUTE] {symbol} [{signal_type}] arrived premarket with bracket legs "
@@ -2285,24 +2235,6 @@ def handle_entry(data, symbol, signal_type, start_time, in_retry=False):
             f"so this is being handled as a MANUAL entry."
         )
         manual_mode = True
-
-    # A MANUAL PAYLOAD'S stop_loss IS A SIZING REFERENCE. Nothing rests at the
-    # broker on this route, so a stop_loss in the message can only ever have
-    # been meant as the denominator for position size — which is what stop_ref
-    # is. Scripts that send one but not the other were silently falling through
-    # to the flat-fraction fallback.
-    #
-    # VBIO, 15 Oct: the PM script sent "managed":"manual" AND stop_loss, so the
-    # premarket conversion above never ran, stop_ref stayed 0, and the position
-    # was sized at a flat 25% of buying power — 135 shares, risk unbounded, on
-    # a trade budgeted for 0.75%. It closed +3.24% and looked like a win.
-    if manual_mode and stop_ref <= 0 and 0 < stop_loss < entry_limit:
-        stop_ref = stop_loss
-        logger.info(
-            f"[SIZE] {symbol} [{signal_type}] no stop_ref in payload — using the stop_loss "
-            f"it sent ({stop_loss}) as the sizing reference instead. Risk-sized, not "
-            f"flat-fraction. No order rests at that price."
-        )
 
     if manual_mode:
         # Never submitted on this route; zeroed so it cannot read as an order.
@@ -2388,16 +2320,6 @@ def handle_entry(data, symbol, signal_type, start_time, in_retry=False):
         if entry_limit <= 0:
             return reject("ENTRY_INVALID", symbol, f"entry_limit must be positive (got {entry_limit})",
                           sig=signal_type)
-        if RISK_SIZING and not (0 < stop_ref < entry_limit):
-            # Not fatal — the trade still goes on, at the smaller flat
-            # fraction — but it is worth saying out loud, because the
-            # operator believes risk is bounded and on this one it is not.
-            send_alert(
-                f"[SIZE] {symbol} [{signal_type}] manual entry has no usable stop_ref "
-                f"(got {stop_ref}, entry {entry_limit}) — falling back to the flat "
-                f"{MANUAL_EQUITY_FRACTION:.0%} fraction. Update the PM script to send stop_ref "
-                f"if you want this position risk-sized."
-            )
     else:
         if not within_trading_window():
             now_ny_str = datetime.now(NY_TZ).strftime("%H:%M:%S")
@@ -2496,13 +2418,12 @@ def handle_entry(data, symbol, signal_type, start_time, in_retry=False):
                           f"could not check buying power, rejecting for safety: {e}",
                           http_status=500, log_level="error", sig=signal_type)
 
-        # SIZING. A bracket entry is measured to its real stop leg; a manual
-        # entry to the stop_ref the Pine script sends for this purpose only.
-        risk_ref = stop_ref if manual_mode else stop_loss
-        qty, size_note = size_position(entry_limit, risk_ref, manual_mode, buying_power, equity)
+        # SIZING. A percentage of account equity, from the size_pct the Pine
+        # script's dropdown sent. The stop plays no part in it.
+        qty, size_note = size_position(entry_limit, data.get("size_pct"), buying_power, equity)
         logger.info(f"[SIZE] {symbol} [{signal_type}] {size_note}")
         if is_add:
-            qty, add_note = adjust_add_size(qty, add_position, entry_limit, manual_mode, equity)
+            qty, add_note = adjust_add_size(qty, add_position, entry_limit, equity)
             size_note = add_note
             logger.info(f"[SIZE] {symbol} [{signal_type}] {add_note}")
 
@@ -2617,8 +2538,7 @@ def handle_entry(data, symbol, signal_type, start_time, in_retry=False):
                     if tp_ok else "NO TP/SL — SET THEM BY HAND ONCE FILLED"
                 )
                 send_alert(
-                    f"[ENTRY-MANUAL] {symbol} [{signal_type}] qty={qty} limit={entry_limit} "
-                    f"stop_ref={stop_ref if stop_ref > 0 else 'none'} (SIZING ONLY — no order at that price) | "
+                    f"[ENTRY-MANUAL] {symbol} [{signal_type}] qty={qty} limit={entry_limit} | {size_note} | "
                     f"extended_hours=True {tp_note} | "
                     f"equity=${equity:.2f} bp=${buying_power:.2f}{note}{vol_note} | Order ID: {submitted.id} | "
                     f"Status: {submitted.status} | Latency: {latency_ms:.1f}ms"
@@ -2633,7 +2553,7 @@ def handle_entry(data, symbol, signal_type, start_time, in_retry=False):
                 stop_distance_pct = ((entry_limit - stop_loss) / entry_limit) * 100
                 send_alert(
                     f"[ENTRY] {symbol} [{signal_type}] qty={qty} limit={entry_limit} TP={take_profit} "
-                    f"SL={stop_loss} (stop dist {stop_distance_pct:.2f}%) | equity=${equity:.2f} "
+                    f"SL={stop_loss} (stop dist {stop_distance_pct:.2f}%) | {size_note} | equity=${equity:.2f} "
                     f"bp=${buying_power:.2f}{note}{vol_note} | Order ID: {submitted.id} | "
                     f"Status: {submitted.status} | Latency: {latency_ms:.1f}ms"
                 )
