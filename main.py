@@ -1,140 +1,60 @@
 """
 Trading bot backend — TradingView -> Flask -> Alpaca.
 
-ARCHITECTURE
-------------
-TradingView decides EVERYTHING. Alpaca only executes. This file is a
-translator between the two, and deliberately makes no price judgements
-of its own.
+TradingView decides everything; Alpaca only executes. This file translates
+between the two and deliberately makes no price judgements of its own: Alpaca's
+free IEX data is unreliable on thin small caps (TNON entry $11.51 vs quote
+$4.55; RDAC $14.33 vs $7.84), so every price arrives from TradingView.
 
-That division exists because Alpaca's free IEX data proved unreliable on
-thin small caps (confirmed live: TNON entry $11.51 vs quote $4.55; RDAC
-$14.33 vs $7.84). Any logic here that read a price would be reading that
-feed. All levels come from TradingView and arrive as instructions.
+ENTRY MODES
+  BRACKET  (regular hours, 09:30-11:35 ET). Limit entry + take-profit + native
+           stop as one Alpaca bracket. The stop rests at the exchange; stop_update
+           and exit messages manage it.
+  MANUAL   (premarket, 04:00-09:29 ET). A plain extended-hours LIMIT with no
+           protective legs, because Alpaca refuses stop orders outside regular
+           hours. Requested with "managed":"manual" or take_profit and stop_loss
+           both 0, and FORCED for any premarket entry (PREMARKET_FORCE_MANUAL).
+           The position is unprotected until the operator acts; the watchdog
+           warns once, and EOD flatten is the only automated backstop.
 
-TWO ENTRY MODES
----------------
-1. BRACKET (regular hours). entry + take_profit + native stop submitted
-   together as one Alpaca bracket. The stop rests at the exchange, and
-   stop_update / exit messages manage it. This is the automated path.
+POSITION SIZING (% of account equity)
+  qty = floor( min(equity * size_pct/100, buying_power * 0.98) / entry_limit )
+  size_pct arrives in every entry from the Pine script's dropdown. A payload
+  with no usable size_pct (an alert built from an older script) is sized at
+  DEFAULT_SIZE_PCT and logged as such. An ADD buys ADD_SIZE_FRACTION of the
+  normal size, capped so the combined position never exceeds MAX_POSITION_PCT.
+  The stop distance plays no part in the size: a wider stop is a bigger dollar
+  loss at the same size_pct. TradingView alerts freeze their inputs when
+  created, so changing the dropdown means recreating the alert.
 
-2. MANUAL (premarket). A plain LIMIT order with extended_hours=True and
-   NO protective legs, because Alpaca rejects stop and stop-limit orders
-   outside regular hours — they are refused outright or sit inactive
-   until 09:30 ET. The operator sets the stop and target by hand after
-   the fill.
+ENTRY-BAR VOLUME FLOOR
+  Enforced here as well as in Pine, because a running TradingView alert holds a
+  frozen copy of the script (NCPL and XLAB, 22 Oct, were entered on 93.7K and
+  264K against a 300K floor). Every entry must carry "vol". With a floor set for
+  the route, a missing or low vol is refused.
+    MIN_ENTRY_VOLUME          bracket/RTH route, shares. Default 300000.
+    MANUAL_MIN_ENTRY_VOLUME   manual/premarket route. Default 0 (off).
 
-   A manual entry is requested by sending "managed":"manual" in the
-   payload, or by sending take_profit and stop_loss as 0.
+INBOUND MESSAGE TYPES
+  entry        bracket order, or plain extended-hours limit if manual
+  stop_update  replace the native stop leg's price (ratchet up only)
+  exit         cancel resting legs, then close. AT MARKET in the regular
+               session; outside it a marketable SELL LIMIT at the sender's
+               "exit_limit" (Alpaca refuses market orders in extended hours).
+               An exit outside regular hours with no exit_limit is refused loudly.
 
-   THE POSITION IS UNPROTECTED UNTIL THE OPERATOR ACTS. That is a
-   deliberate choice, not an oversight, so the naked-position watchdog
-   warns once at entry rather than screaming every cycle — but the
-   exposure is real and belongs to whoever is awake.
+CREDENTIAL FAILURES (7 Dec)
+  The first live start sent live keys to the PAPER endpoint (the LIVE_TRADING
+  variable did not exist) and Alpaca answered 40110000 "request is not
+  authorized" to every call. The old code treated that as an emergency, called
+  flatten about ten times a second and never paused. An authorisation failure
+  now raises ONE alert, backs off, and retries; nothing is flattened, because a
+  position cannot be closed with credentials Alpaca rejects. The startup log
+  states which endpoint (LIVE or PAPER) the bot is talking to.
 
-POSITION SIZING (1 Dec)
------------------------
-Risk-based sizing is gone. The size is now a PERCENTAGE OF ACCOUNT EQUITY,
-chosen in the Pine script's Inputs tab (dropdown) and sent in every entry as
-"size_pct":
-
-    qty = floor( min(equity * size_pct / 100, buying_power * 0.98) / entry_limit )
-
-The stop distance no longer has any say in the size. A wider stop therefore
-means a bigger loss in dollars at the same size_pct — that is the trade-off
-of this model, and the only brakes left are the size_pct itself, the
-MAX_POSITION_PCT ceiling, and buying power.
-
-A payload with no usable size_pct (an alert built from an older script, or a
-value outside 0-100) is sized at DEFAULT_SIZE_PCT and says so in the log.
-TradingView alerts freeze their inputs when created, so changing the dropdown
-in the script does NOT change a running alert — recreate the alert.
-
-An ADD buys ADD_SIZE_FRACTION of the normal size (the same size_pct), capped
-so the COMBINED position never exceeds MAX_POSITION_PCT of equity.
-
-ENTRY-BAR VOLUME FLOOR (22-26 Oct)
-----------------------------------
-The Pine scripts have a minimum-volume gate on the reclaim bar. A TradingView
-alert runs a FROZEN copy of the script and its inputs from the moment it was
-created, so an alert built from an older copy simply never had the gate: NCPL
-and XLAB, 22 Oct, were entered on 93.7K and 264K volume against a 300K floor
-because both alerts predate the input. The gate in the script cannot be
-trusted to be in the alert.
-
-So the floor is enforced HERE as well. Every entry must carry "vol" (the
-reclaim bar's share volume). If a floor is configured for the route and the
-payload has no vol, or vol is under the floor, the entry is refused. An alert
-built from an old script sends no vol at all, so it is refused automatically
-and cannot trade ungated.
-
-  MIN_ENTRY_VOLUME          bracket / RTH route, shares. Default 300000.
-  MANUAL_MIN_ENTRY_VOLUME   manual / premarket route, shares. Default 0 (off):
-                            premarket volume is far lower than RTH volume and
-                            the right floor has not been measured yet.
-
-A floor of 0 turns the check off for that route. The payload's own "min_vol"
-and "ver" are logged on every entry so the log shows exactly what each alert
-believed it was running.
-
-Inbound message types:
-
-  entry        -> bracket order, or plain extended-hours limit if manual
-  stop_update  -> replace the native stop leg's price (ratchet up only)
-  exit         -> cancel resting legs, then close. AT MARKET during the
-                  regular session; OUTSIDE it, a marketable SELL LIMIT at the
-                  "exit_limit" price the sender supplies, because Alpaca
-                  refuses market orders in extended hours. An exit sent
-                  premarket with no exit_limit is refused loudly rather than
-                  attempted and lost.
-
-                  This is what makes a premarket stop possible at all. Not a
-                  stop ORDER — Alpaca will not hold one before 09:30, which is
-                  why every attempt to pre-set one has failed. Nothing rests.
-                  The level lives in TradingView, and the instant it breaks a
-                  fresh sell is submitted, which is simply the order the
-                  operator would have placed by hand at that moment.
-
-NOT-TRADABLE RETRY (21 Nov)
----------------------------
-AKAN, 20 Nov 06:55 ET: Alpaca refused the entry with
-{"code":42210000,"message":"asset \"AKAN\" is not tradable"}. The repeat alert
-10s later was blocked as a DUPLICATE (the dedupe key is recorded before the
-submit), and the next signal came 40 minutes later at a price ~12% higher.
-
-That specific error is now retried in a background thread: every
-NOT_TRADABLE_RETRY_INTERVAL seconds, for up to NOT_TRADABLE_RETRY_SECONDS.
-Each attempt is a full pass through handle_entry, so the window, volume floor,
-concurrency cap, sizing and duplicate checks are all re-run from scratch — the
-retry can never enter a trade that a fresh alert would have been refused. The
-entry price is still the one the script sent; nothing here looks a price up.
-An exit message for the symbol cancels a pending retry. Set
-NOT_TRADABLE_RETRY_SECONDS=0 to turn the retry off.
-
-EXIT HANDLING AUDIT (21 Nov)
-----------------------------
-Found by reading the 20 Nov VWAV log:
-
-  * The Pine script sent the same exit 3-4 times within a second. Each copy
-    cancelled the previous copy's resting sell and sent its own, sized from a
-    position quantity read BEFORE the cancel. One copy asked to sell 51 sh with
-    12 left and failed. Exits are now serialised per symbol, an exit that is
-    already working is left alone (it keeps working through partial fills), and
-    the quantity is re-read after the cancel.
-  * The [WIN]/[LOSS] line and the daily P/L summary counted ONE exit order. VWAV
-    #1 logged -$0.58 (7 sh) when the account actually lost $4.32 (52 sh); VWAV
-    #2 logged -$1.92 (12 sh) against a real -$8.39. All sell fills are now
-    summed.
-  * watch_exit_fill compared the status to 'canceled' etc. exactly, but str() of
-    an Alpaca status is 'OrderStatus.CANCELED', so a cancelled exit was never
-    recognised. Status is now normalised.
-  * The take-profit guard treated PARTIALLY_FILLED as terminal and stopped
-    watching, so an orphaned target could outlive its position.
-  * The 401/403 auth check was a substring test, so any error text containing
-    those digits (Alpaca's own insufficient-qty code is 40310000) could trigger
-    emergency_flatten. It now looks at the HTTP status.
-  * A missing WEBHOOK_SECRET env var made `None != None` False, i.e. every
-    request authenticated. The webhook now fails closed.
+ACCOUNT TYPE
+  A cash account (no margin) spends settled cash only. Startup logs the account
+  multiplier, cash, day-trade status and any trading block so this is visible.
 """
 
 import hmac
@@ -147,8 +67,8 @@ import threading
 import time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-from zoneinfo import ZoneInfo
 from logging.handlers import RotatingFileHandler
+from zoneinfo import ZoneInfo
 
 from flask import Flask, request
 
@@ -165,17 +85,14 @@ from alpaca.trading.enums import OrderSide, TimeInForce, OrderType, OrderClass, 
 from requests.exceptions import Timeout, ConnectionError
 
 # ============================================================
-# Timezones
-#   NY_TZ  -- the zone the bot REASONS in (entry window, EOD, session date)
-#   MEL_TZ -- the zone the operator READS in (display only)
+# Timezones: NY_TZ is what the bot reasons in; MEL_TZ is display only.
 # ============================================================
 NY_TZ = ZoneInfo("America/New_York")
 MEL_TZ = ZoneInfo("Australia/Melbourne")
 
 
 class DualTZFormatter(logging.Formatter):
-    """Stamps each record in New York time (what the bot gates on) and
-    Melbourne time (what the operator sees when reviewing)."""
+    """Stamps each record in New York time and Melbourne time."""
 
     def formatTime(self, record, datefmt=None):
         et = datetime.fromtimestamp(record.created, NY_TZ)
@@ -187,7 +104,6 @@ _fmt = DualTZFormatter("%(asctime)s [%(levelname)s] %(message)s")
 
 log_handler = RotatingFileHandler("bot.log", maxBytes=10 * 1024 * 1024, backupCount=10)
 log_handler.setFormatter(_fmt)
-
 stream_handler = logging.StreamHandler()
 stream_handler.setFormatter(_fmt)
 
@@ -196,245 +112,127 @@ logger = logging.getLogger("trading_bot")
 
 app = Flask(__name__)
 
-is_live = os.getenv("LIVE_TRADING", "False") == "True"
 
+def env_bool(name, default=False):
+    """Tolerant boolean env var: true/1/yes/y/on (any case, optional quotes)."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().strip("\"'").strip().lower() in ("true", "1", "yes", "y", "on")
+
+
+def env_float(name, default):
+    try:
+        return float(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def env_int(name, default):
+    try:
+        return int(float(os.getenv(name, str(default))))
+    except (TypeError, ValueError):
+        return int(default)
+
+
+is_live = env_bool("LIVE_TRADING", False)
+MODE = "LIVE" if is_live else "PAPER"
 BUILD_TAG = os.getenv("RAILWAY_GIT_COMMIT_SHA", "local")[:8]
 
-logger.info(f"--- BOT STARTED: LIVE_TRADING={is_live} BUILD={BUILD_TAG} ---")
+logger.info(
+    f"--- BOT STARTED: LIVE_TRADING={is_live} (raw value: {os.getenv('LIVE_TRADING')!r}) "
+    f"endpoint={MODE} BUILD={BUILD_TAG} ---"
+)
+if not is_live:
+    logger.warning(
+        "[BOOT] LIVE_TRADING is not true, so this bot is talking to Alpaca's PAPER endpoint. "
+        "Live API keys will be refused there (error 40110000). Set LIVE_TRADING=True in the "
+        "service variables to trade the live account."
+    )
+if os.getenv("APCA_API_BASE_URL"):
+    logger.info(
+        f"[BOOT] APCA_API_BASE_URL is set ({os.getenv('APCA_API_BASE_URL')}) but this bot does NOT read it; "
+        f"LIVE_TRADING alone chooses the {MODE} endpoint."
+    )
 
 trading_client = TradingClient(
-    os.getenv("APCA_API_KEY_ID"), os.getenv("APCA_API_SECRET_KEY"), paper=not is_live
+    (os.getenv("APCA_API_KEY_ID") or "").strip(),
+    (os.getenv("APCA_API_SECRET_KEY") or "").strip(),
+    paper=not is_live,
 )
 
 bot_start_time = time.time()
 manager_status = {"last_heartbeat": time.time(), "is_alive": True}
 symbol_error_counts = {}
 symbol_alert_cooldown = {}
-ERROR_ALERT_INTERVAL = 10
 
-ENTRY_ORDER_TIMEOUT_SECONDS = int(os.getenv("ENTRY_ORDER_TIMEOUT_SECONDS", "300"))
+# ============================================================
+# CONFIG
+# ============================================================
+ENTRY_ORDER_TIMEOUT_SECONDS = env_int("ENTRY_ORDER_TIMEOUT_SECONDS", 300)
 
-# ---------------------------------------------------------------- EXITS ----
-# An exit OUTSIDE regular hours cannot use close_position(): that submits a
-# MARKET order, and Alpaca refuses market orders in extended hours exactly as
-# it refuses stops. Every premarket exit this bot has ever "done" was actually
-# the operator closing by hand at Alpaca — the log recorded it as
-# "exit: limit" and the bot never submitted one itself.
-#
-# So outside regular hours an exit is a marketable SELL LIMIT instead:
-# extended_hours=True, TIF=DAY, priced from a number TRADINGVIEW SENDS. The
-# bot does not look the price up. Alpaca's IEX feed is unreliable on exactly
-# these names (TNON $11.51 vs quote $4.55; RDAC $14.33 vs $7.84) and a limit
-# built on a bad quote is a limit that never fills.
-#
-# A sell limit priced BELOW the market is harmless — it executes at the best
-# bid, not at the limit. The only way to get hurt is pricing it too HIGH and
-# not filling at all, which is why the Pine script discounts it before
-# sending and why an unfilled exit raises a [CRIT] rather than going quiet.
+# Exits: market in the regular session, marketable sell limit outside it.
 REGULAR_SESSION_START = os.getenv("REGULAR_SESSION_START", "09:30")
 REGULAR_SESSION_END = os.getenv("REGULAR_SESSION_END", "15:59")
-EXIT_FILL_TIMEOUT = int(os.getenv("EXIT_FILL_TIMEOUT", "60"))
+EXIT_FILL_TIMEOUT = env_int("EXIT_FILL_TIMEOUT", 60)
 
-# Two windows, both ET.
-#
-# BRACKET window: regular hours, where a protective stop can rest at the
-# exchange. This is the automated, walk-away path.
-#
-# 09:30, not 09:35, from 16 Oct. The VSA RTH script fires from the bell and
-# the two windows disagreeing cost DRMA on 15 Oct — a 4.9% stop, correctly
-# sized at 250 shares, refused at 09:33 for arriving two minutes early. The
-# old 09:35 start existed to sit out the opening spread, which is a real cost
-# (the entry is a limit with a buffer, and a triggered stop becomes a market
-# order), but a signal refused for a reason that has nothing to do with the
-# setup is worse. One window, decided once, in the script and here.
-#
-# It also closes the 09:30-09:34 dead zone: premarket ends 09:29, brackets now
-# begin 09:30, so there is no minute where a signal belongs to neither route.
+# BRACKET window (regular hours) and MANUAL window (premarket), both ET.
 TRADING_WINDOW_START = os.getenv("TRADING_WINDOW_START", "09:30")
 TRADING_WINDOW_END = os.getenv("TRADING_WINDOW_END", "11:35")
-
-# MANUAL window: premarket. Entries here carry NO protective legs, so the
-# window is deliberately narrow and the operator must be at the screen.
 PREMARKET_WINDOW_START = os.getenv("PREMARKET_WINDOW_START", "04:00")
 PREMARKET_WINDOW_END = os.getenv("PREMARKET_WINDOW_END", "09:29")
 
-# Alpaca stops accepting extended-hours orders at 09:30. Cutting off two
-# minutes early avoids a race where the order is accepted premarket but
-# routes into the opening auction.
-MAX_CONCURRENT_POSITIONS = int(os.getenv("MAX_CONCURRENT_POSITIONS", "1"))
+MAX_CONCURRENT_POSITIONS = env_int("MAX_CONCURRENT_POSITIONS", 1)
 
-# ============================================================
-# POSITION SIZING — % OF ACCOUNT EQUITY (1 Dec)
-#
-# This replaces the 28 Sep RISK-BASED sizing. The Pine script's dropdown
-# (10 / 25 / 50 / 75 / 100 %) arrives as "size_pct" in every entry payload and
-# the position is that share of EQUITY, bounded by buying power:
-#
-#   qty = floor( min(equity * size_pct/100, buying_power * 0.98) / entry_limit )
-#
-# What that means in practice: the stop distance no longer shapes the size, so
-# the dollar loss on a stopped-out trade is  size_pct x stop distance.  At 50%
-# size and a ~7% stop that is ~3.5% of the account per loss; at 100% it is ~7%.
-# An ADD (below) can double the exposure. Pick the dropdown with that in mind.
-#
-# DEFAULT_SIZE_PCT is used ONLY when a payload arrives with no usable
-# size_pct (an alert built from an older script). It is deliberately modest.
-DEFAULT_SIZE_PCT = float(os.getenv("DEFAULT_SIZE_PCT", "25.0"))
+# Sizing. DEFAULT_SIZE_PCT is used only when a payload has no usable size_pct.
+DEFAULT_SIZE_PCT = env_float("DEFAULT_SIZE_PCT", 25.0)
+MAX_POSITION_PCT = env_float("MAX_POSITION_PCT", 100.0)
+MAX_STOP_DISTANCE_PCT = env_float("MAX_STOP_DISTANCE_PCT", 15.0)  # bracket entries only
 
-# The most of the account that may sit in one position, whatever the dropdown
-# says and INCLUDING an add. 100 means "no ceiling beyond buying power".
-MAX_POSITION_PCT = float(os.getenv("MAX_POSITION_PCT", "100.0"))
+MIN_ENTRY_VOLUME = env_float("MIN_ENTRY_VOLUME", 300000)
+MANUAL_MIN_ENTRY_VOLUME = env_float("MANUAL_MIN_ENTRY_VOLUME", 0)
 
-# Manual entries carry no stop, so this cap cannot protect them. It only
-# applies to bracket entries, where a stop price is actually supplied.
-MAX_STOP_DISTANCE_PCT = float(os.getenv("MAX_STOP_DISTANCE_PCT", "15.0"))
+# Alpaca refuses a bracket whose stop is not at least one cent below the entry.
+MIN_STOP_GAP = env_float("MIN_STOP_GAP", 0.01)
 
-# --- ENTRY-BAR VOLUME FLOOR (server-side) -----------------------------------
-# The Pine scripts carry the same gate, but a TradingView alert freezes its own
-# copy of the script when it is created, so the gate in the script says nothing
-# about the gate in a running alert. NCPL and XLAB, 22 Oct: alerts created
-# before the volume input existed sent entries on 93.7K and 264K against a
-# 300K floor, and the chart label said BLOCKED the whole time.
-#
-# This is the copy that cannot go stale. The entry must carry "vol"; if a floor
-# is set for the route and vol is missing or under it, the entry is refused.
-# An alert from an old script sends no vol, so it is refused outright and has
-# to be recreated — which is the point.
-#
-# Shares, per BAR, so it scales with the chart timeframe. 0 = off for that
-# route. The manual/premarket floor defaults to OFF: premarket volume is a
-# fraction of RTH volume and the right number has not been measured.
-MIN_ENTRY_VOLUME = float(os.getenv("MIN_ENTRY_VOLUME", "300000"))
-MANUAL_MIN_ENTRY_VOLUME = float(os.getenv("MANUAL_MIN_ENTRY_VOLUME", "0"))
+# Fractional positions worth less than this do not use a slot, are not tracked
+# and do not trigger the naked-position watchdog (EOD flatten still closes them).
+# 7 Dec: three leftover positions (two of them fractional dust) held all slots
+# and blocked five signals.
+DUST_POSITION_MAX_VALUE = env_float("DUST_POSITION_MAX_VALUE", 1.0)
 
-# Alpaca refuses a bracket whose stop is not at least one cent below the entry:
-#   "stop_loss.stop_price must be <= base_price - 0.01"
-# Confirmed live 24 Sep on DCX at $0.0553 — a 1.5% buffer is under a tenth of a
-# cent there, so the order was rejected four times and nothing traded.
-#
-# The bot widens the stop to meet the minimum rather than failing at the
-# broker. On a cheap enough stock one cent is a large percentage, so the
-# existing MAX_STOP_DISTANCE_PCT check then rejects it cleanly with a readable
-# reason instead of a [CRIT] submission error.
-MIN_STOP_GAP = float(os.getenv("MIN_STOP_GAP", "0.01"))
+# ADD (scale-in), once per position.
+ADD_ENABLED = env_bool("ADD_ENABLED", True)
+ADD_SIZE_FRACTION = env_float("ADD_SIZE_FRACTION", 1.0)
+ADD_FILL_TIMEOUT = env_int("ADD_FILL_TIMEOUT", 120)
 
-# --- ADD (scale-in), ONCE PER POSITION -----------------------------------------
-# A second buy signal while a position is open can ADD to it, exactly once. The Pine script marks the message
-# "add":true; the bot is the judge of whether an add is possible, because only the bot knows the real position:
-#   - add flagged but NO position (the script thought it was in a trade that is not real) -> handled as a NORMAL entry
-#   - add flagged, position open, not yet added                                          -> ADD
-#   - add flagged, position open, already added                                          -> refused (ADD_ALREADY)
-# The add is a plain limit BUY for ADD_SIZE_FRACTION of the normal size (the same size_pct as the entry), capped so
-# the COMBINED position never exceeds MAX_POSITION_PCT of equity. On the bracket route it is protected afterwards
-# with its own OCO (target + stop) for just the added shares, so the original bracket and the add together reserve
-# exactly the position. Anything other than a clean fill of the add leaves the original position exactly as it was.
-ADD_ENABLED = os.getenv("ADD_ENABLED", "True") == "True"
-ADD_SIZE_FRACTION = float(os.getenv("ADD_SIZE_FRACTION", "1.0"))
-ADD_FILL_TIMEOUT = int(os.getenv("ADD_FILL_TIMEOUT", "120"))
-
-# --- NOT-TRADABLE RETRY --------------------------------------------------------
-# Alpaca answered an entry with code 42210000 ('asset "X" is not tradable'). AKAN, 20 Nov 06:55 ET: the first alert was
-# refused, the repeat 10s later was blocked as a DUPLICATE, and the next signal arrived 40 minutes later ~12% higher.
-#
-# That one error is retried in a background thread every NOT_TRADABLE_RETRY_INTERVAL seconds for up to
-# NOT_TRADABLE_RETRY_SECONDS. Capped short on purpose: the entry is a limit at the price the script sent, so a retry
-# that lands minutes later is a different trade from the one that was approved. 0 turns the retry off (the failure is
-# then just logged as a NOT_TRADABLE reject).
-NOT_TRADABLE_RETRY_SECONDS = int(os.getenv("NOT_TRADABLE_RETRY_SECONDS", "30"))
-NOT_TRADABLE_RETRY_INTERVAL = float(os.getenv("NOT_TRADABLE_RETRY_INTERVAL", "5"))
+# 'Asset is not tradable' (42210000) is retried briefly in the background.
+NOT_TRADABLE_RETRY_SECONDS = env_int("NOT_TRADABLE_RETRY_SECONDS", 30)
+NOT_TRADABLE_RETRY_INTERVAL = env_float("NOT_TRADABLE_RETRY_INTERVAL", 5)
 NOT_TRADABLE_MSG = "Asset not tradable"
 
-# --- PREMARKET RESTING TARGET ------------------------------------------------
-# Alpaca refuses a STOP outside regular hours, which is why manual entries have
-# never carried protection. It does NOT refuse a SELL LIMIT: extended_hours with
-# TIF=DAY is accepted. So the profit half of the trade can be automated even
-# though the loss half cannot.
-#
-# Added 2 Oct after MEDS: a clear 4.90 target, filled at 4.40, exited 4.71
-# because the order was placed by hand and not fast enough. 16 shares x 19c
-# left on the table for no reason other than typing speed.
-#
-# This watches the buy order, and once it fills, rests a sell limit at the
-# target for the quantity actually filled. It then keeps watching: if the
-# position disappears (you sold by hand) the resting sell is CANCELLED, because
-# a sell that outlives its position fills into a SHORT.
-# --- STOP RE-ARM -------------------------------------------------------------
-# How hard the watchdog tries to put a missing stop back, and what it does when
-# price has ALREADY passed the level it is trying to restore.
-REARM_STOP = os.getenv("REARM_STOP", "True") == "True"
-MAX_REARM_ATTEMPTS = int(os.getenv("MAX_REARM_ATTEMPTS", "3"))
-REARM_BREACH_PAD_PCT = float(os.getenv("REARM_BREACH_PAD_PCT", "0.5"))
-REARM_FALLBACK_PCT = float(os.getenv("REARM_FALLBACK_PCT", "10.0"))
+# Stop re-arm (naked-position watchdog).
+REARM_STOP = env_bool("REARM_STOP", True)
+MAX_REARM_ATTEMPTS = env_int("MAX_REARM_ATTEMPTS", 3)
+REARM_BREACH_PAD_PCT = env_float("REARM_BREACH_PAD_PCT", 0.5)
+REARM_FALLBACK_PCT = env_float("REARM_FALLBACK_PCT", 10.0)
 
-MANUAL_TP = os.getenv("MANUAL_TP", "True") == "True"
-TP_ARM_TIMEOUT = int(os.getenv("TP_ARM_TIMEOUT", "300"))
-TP_GUARD_SECONDS = int(os.getenv("TP_GUARD_SECONDS", "21600"))
+# Premarket resting target.
+MANUAL_TP = env_bool("MANUAL_TP", True)
+TP_ARM_TIMEOUT = env_int("TP_ARM_TIMEOUT", 300)
+TP_GUARD_SECONDS = env_int("TP_GUARD_SECONDS", 21600)
 
-ORDERS_DEBUG_INTERVAL_SECONDS = int(os.getenv("ORDERS_DEBUG_INTERVAL_SECONDS", "30"))
-
-# The [ORDERS] snapshot prints when it CHANGES. This is only the fallback
-# heartbeat so a long quiet hold still shows the bot is watching.
-ORDERS_HEARTBEAT_SECONDS = int(os.getenv("ORDERS_HEARTBEAT_SECONDS", "600"))
-
-# Earlier than the old 15:55 so a failed close has room to retry while the
-# market is still open. A market order submitted at 16:00 does not fill.
+ORDERS_HEARTBEAT_SECONDS = env_int("ORDERS_HEARTBEAT_SECONDS", 600)
 EOD_FLATTEN_TIME = os.getenv("EOD_FLATTEN_TIME", "15:45")
-
 DEFAULT_SIGNAL_TAG = os.getenv("DEFAULT_SIGNAL_TAG", "UNTAGGED")
 
-# Which strategies may trade, and by which route.
-#
-# This exists because Pine scripts are switched on and off in TradingView, not
-# here. An alert left live on a retired script will keep firing, and without
-# this the bot would happily trade it. Confirmed live 22 Sep: a KST RTH entry
-# was rejected on the concurrency cap, the Pine script did not know, and it
-# later sent an exit that closed an unrelated premarket position.
-#
-# Prefix match, so LOW_TEST_1 and LOW_TEST_5 are both covered by LOW_TEST.
-# Set either list to "*" to accept anything on that route.
-#
-# BLUE covers the Blue Spike PM script's whole family of tags — BLUE_KST_5,
-# BLUE_CONF_KST_5, BLUE_CONF_LT_5, BLUE_CONF_REV_5 — because the match is on
-# the prefix. It was missing until 28 Sep, when two live premarket entries
-# (GYGY, SCYX) were refused at 07:35 ET: the script was new, the list was not
-# updated with it, and the guard correctly rejected what it did not recognise.
-# The lesson is that this list is a deploy step for every new strategy, not
-# a set-and-forget.
-#
-# BLUE added to BRACKET_SIGNALS on 30 Sep, a deliberate trading decision
-# rather than a config fix. On 29 Sep a BLUE_CONF_REV_5 fired on SLND at
-# 10:20 ET inside the bracket window and was refused.
-#
-# Worth being clear about what this route does differently, because it is NOT
-# simply "the same strategy while asleep":
-#
-#   - A REAL stop rests at the exchange. Premarket cannot have one, so there
-#     the risk figure is a calculation the operator has to honour by hand —
-#     and on 29 Sep VVOS blew through its stop_ref and lost 2.5x the budget.
-#     Here the broker enforces it.
-#   - MAX_STOP_DISTANCE_PCT applies. A wide-stop chase (EVGN's 28%) is
-#     rejected outright, which the premarket path cannot do.
-#   - A take_profit is MANDATORY. take_profit=0 is rejected as TP_NOT_SET, so
-#     every ticker's target must be set on the RTH chart or nothing trades.
-#   - Sizing is the script's size_pct dropdown on both routes.
-# RETEST added 30 Sep for the new 1m retest script. Prefix match, so it covers
-# RETEST_1, RETEST_5 and anything else that timeframe suffix produces.
-# NOTE: this is only the FALLBACK. If MANUAL_SIGNALS is set as an env var in
-# Railway, that value wins and this line is never read — check the
-# "[CONFIG] signals allowed" boot line to see which one is actually live.
-#
-# 14 Oct cost a whole session to this list: five signals, five rejects, no
-# entries, and it went unnoticed for ten hours. The VSA scripts replaced the
-# blue RTH bot and send VSA_* tags that nothing here recognised.
-#
-# CHRISBOT added 4 Nov for the CHRISBOT1501 scripts (tags CHRISBOT1501_RTH on
-# the bracket route, CHRISBOT1501_PM on the manual route). Same caveat as
-# above: if either list is set as an env var in Railway, add CHRISBOT THERE.
-#
-# Matching is by PREFIX, so a tag below covers every variant that starts with
-# it. ADD NEW SCRIPT TAGS HERE WHEN YOU ADD A SCRIPT — and keep the two lists
-# separate. The whole point is catching an alert pointed at the wrong route,
-# which is exactly what happened to CIGL.
+# Credential-failure handling.
+AUTH_ALERT_INTERVAL = env_int("AUTH_ALERT_INTERVAL", 300)
+AUTH_BACKOFF_MAX = env_int("AUTH_BACKOFF_MAX", 60)
+
+# Which strategies may trade, and by which route (prefix match). ADD NEW SCRIPT
+# TAGS HERE. If either list is set as an env var in Railway, that value wins and
+# the default is never read; the [CONFIG] boot line shows the live lists.
 MANUAL_SIGNALS = [t.strip().upper() for t in os.getenv(
     "MANUAL_SIGNALS",
     "KST_X,LOW_TEST,HTF_REVERSAL,BLUE,RETEST,VSA_PM,CHRISBOT").split(",") if t.strip()]
@@ -442,76 +240,24 @@ BRACKET_SIGNALS = [t.strip().upper() for t in os.getenv(
     "BRACKET_SIGNALS",
     "KST_X,BLUE,VSA_2BLUE,VSA_2PURP,PMR,CHRISBOT").split(",") if t.strip()]
 
-# Alpaca cannot accept a bracket outside regular hours — no stop leg, no OCO,
-# nothing. So a premarket message carrying stop_loss and take_profit is not a
-# bracket request the broker could ever honour; it is a manual entry whose
-# author did not know that. CIGL, 14 Oct: VSA_PM_2BLUE_1 fired at 07:09 ET
-# with a real stop_loss, routed to brackets, and was refused twice.
-#
-# With this ON, any entry arriving inside the premarket window is handled as
-# manual whatever the payload says. Turn it off and premarket scripts must send
-# "managed":"manual" themselves.
-PREMARKET_FORCE_MANUAL = os.getenv("PREMARKET_FORCE_MANUAL", "True") == "True"
+# Alpaca cannot bracket before 09:30, so any entry inside the premarket window
+# is handled as manual whatever legs it carries.
+PREMARKET_FORCE_MANUAL = env_bool("PREMARKET_FORCE_MANUAL", True)
+ENFORCE_SIGNAL_OWNERSHIP = env_bool("ENFORCE_SIGNAL_OWNERSHIP", True)
 
-
-ENFORCE_SIGNAL_OWNERSHIP = os.getenv("ENFORCE_SIGNAL_OWNERSHIP", "True") == "True"
-
-
-def owns_position(symbol, data):
-    """Is the sender of this message the script that opened the position?
-
-    A Pine script cannot see whether its entry was accepted. If the bot
-    rejected it — concurrency cap, window, buying power — the script still
-    believes it is in a trade, manages the phantom, and eventually sends an
-    exit. That exit would otherwise close whatever real position exists on the
-    symbol, which is exactly what happened on 22 Sep: a rejected KST RTH entry
-    later closed an unrelated premarket LOW_TEST position in GRML.
-
-    Returns (ok, reason). Messages with no signal tag are allowed through, so
-    older scripts keep working.
-    """
-    if not ENFORCE_SIGNAL_OWNERSHIP:
-        return True, None
-
-    claimed = str(data.get("signal", "")).upper()
-    if not claimed:
-        return True, None
-
-    owner = pending_signal_types.get(symbol)
-    if owner is None:
-        return True, None
-
-    if claimed != owner:
-        return False, (
-            f"'{claimed}' does not own this position — it was opened by "
-            f"'{owner}'. Ignoring so a phantom position cannot close a real one"
-        )
-    return True, None
-
-
-def signal_allowed(signal_type, manual_mode):
-    """True if this tag is permitted on this route."""
-    allowed = MANUAL_SIGNALS if manual_mode else BRACKET_SIGNALS
-    if "*" in allowed:
-        return True
-    return any(signal_type.startswith(prefix) for prefix in allowed)
-
+# ============================================================
+# SHARED STATE
+# ============================================================
 order_lock = threading.Lock()
-
 recent_signals = {}
 SIGNAL_DEDUPE_WINDOW_SECONDS = 15
-
 pending_signal_types = {}
 
-# Symbols with a not-tradable retry thread running. One thread per symbol; an
-# exit message for the symbol removes it from here, which is how the retry is
-# told to stop.
+# One not-tradable retry thread per symbol; an exit message cancels it.
 not_tradable_lock = threading.Lock()
 not_tradable_retrying = set()
 
-# EXIT STATE. exit_locks serialises exit messages per symbol (the same exit can
-# arrive 3-4 times within a second); active_exit remembers the extended-hours
-# SELL LIMIT currently working so a repeat can be recognised and left alone.
+# Exits are serialised per symbol; active_exit remembers the working sell limit.
 exit_state_lock = threading.Lock()
 active_exit = {}            # symbol -> (order_id, limit_price)
 exit_locks_guard = threading.Lock()
@@ -519,9 +265,7 @@ exit_locks = {}             # symbol -> threading.Lock
 EXIT_REPLACING = "REPLACING"
 EXIT_FILL_LOOKBACK_GRACE_SECONDS = 30
 
-# Symbols entered via the manual path. Their positions have no stop leg BY
-# DESIGN, so the naked-position watchdog must not treat them as an
-# emergency every cycle.
+# Manual-path symbols have no stop leg BY DESIGN.
 manual_managed_lock = threading.Lock()
 manual_managed_symbols = set()
 
@@ -534,53 +278,33 @@ signal_stats = defaultdict(lambda: {"entries": 0, "wins": 0, "losses": 0, "pl": 
 force_close_lock = threading.Lock()
 force_close_symbols = set()
 
-# Symbols that have already been added to once while their position is open.
 added_lock = threading.Lock()
 added_symbols = set()
-# symbol -> ids of the STOP legs belonging to ADD protection (the original bracket's leg is in stop_leg_ids).
-add_stop_leg_ids = {}
+add_stop_leg_ids = {}       # symbol -> STOP leg ids that protect ADDs
 
-# symbol -> order id of the bracket's STOP leg, captured from the submit
-# response at entry time.
-#
-# WHY THIS EXISTS: the open-orders LIST endpoint does not reliably return
-# both OCO siblings once the parent entry has filled. Confirmed live across
-# four trades -- while the entry was unfilled both legs showed as HELD and
-# nested, then the moment the entry left the open list only the take-profit
-# LIMIT came back and the STOP disappeared. Looking the leg up by its own
-# id sidesteps the list endpoint entirely.
+# The open-orders LIST endpoint does not reliably return both OCO siblings once
+# the parent has filled, so the stop leg's id is remembered and looked up directly.
 stop_leg_lock = threading.Lock()
 stop_leg_ids = {}
 
-# --- THE PRICE THE STOP SHOULD BE AT ----------------------------------------
-# AMOD, 2 Oct: a bracket entry partially filled (3 of 20). 302s later the
-# stale-entry sweeper cancelled the unfilled parent, and Alpaca took the STOP
-# LEG WITH IT. Three shares then sat unprotected for fifteen minutes while two
-# ratchets bounced off NO_STOP_ORDER. It only cost $11 because the stock went
-# up; the same sequence on a full fill is the whole position naked, on the one
-# route that exists precisely because nobody is awake to watch it.
-#
-# The watchdog already SAW it — it printed [CRIT] and did nothing. So the leg
-# id is no longer enough; we also remember the PRICE, and the watchdog puts a
-# fresh standalone stop back. Remembering the price is what makes re-arming
-# possible at all: a cancelled leg takes its price with it.
-#
-# Deliberately NOT keyed to how the stop went missing. A cancelled bracket, a
-# leg rejected at the broker, a manual cancel in the Alpaca UI — the position
-# is equally naked and the response is the same.
+# The price the stop SHOULD be at (AMOD, 2 Oct: cancelling a part-filled parent
+# took the stop leg with it). A cancelled leg takes its price with it, so the
+# price is remembered separately and the watchdog can put a stop back.
 stop_price_lock = threading.Lock()
-last_known_stop = {}        # symbol -> the stop price that SHOULD be resting
-rearm_attempts = {}         # symbol -> tries so far, so a broken symbol cannot spam
+last_known_stop = {}
+rearm_attempts = {}
 
 # symbol -> consecutive watchdog cycles with an open position and no live stop.
-# MODULE-LEVEL ON PURPOSE. It used to be a local inside position_manager_loop(),
-# so rearm_stop() — a separate module-level function — hit a NameError on its
-# naked_streak.pop(...) AFTER the replacement stop had already been submitted.
-# The stop was placed, the exception was swallowed as a 'transient error', and
-# no [REARM] confirmation was ever logged.
 naked_streak = {}
 
+# Credential state.
+auth_lock = threading.Lock()
+auth_state = {"ok": True, "since": None, "last_alert": 0.0, "failures": 0}
 
+
+# ============================================================
+# STATE HELPERS
+# ============================================================
 def remember_stop_price(symbol, price):
     try:
         price = float(price)
@@ -629,10 +353,12 @@ def forget_stop_leg(symbol):
         stop_leg_ids.pop(symbol, None)
 
 
+def send_alert(message):
+    logger.info(f"ALERT: {message}")
+
+
 def reject(tag, symbol, message, http_status=200, log_level="info", sig=None):
-    """Central reject helper. Every rejection MUST go through this so the
-    reason is tagged distinctly in the log and tallied for the daily
-    summary."""
+    """Central reject helper: every rejection is tagged in the log and tallied."""
     key = f"{tag}|{sig.upper()}" if sig else tag
     with reject_tally_lock:
         reject_reason_counts[key] = reject_reason_counts.get(key, 0) + 1
@@ -675,6 +401,9 @@ def log_signal_summary():
         signal_stats.clear()
 
 
+# ============================================================
+# ERROR CLASSIFICATION
+# ============================================================
 def is_transient_error(e):
     if isinstance(e, (Timeout, ConnectionError)):
         return True
@@ -684,10 +413,7 @@ def is_transient_error(e):
 
 
 def is_not_tradable_error(e):
-    """True for Alpaca's 'asset is not tradable' refusal (code 42210000).
-
-    Matched on the code OR the message text, since the SDK wraps the broker's
-    JSON body in an exception string and either part may survive the wrapping."""
+    """Alpaca's 'asset is not tradable' refusal (code 42210000)."""
     err_str = str(e)
     return "42210000" in err_str or "is not tradable" in err_str.lower()
 
@@ -695,51 +421,72 @@ def is_not_tradable_error(e):
 def is_auth_error(e):
     """True only for a genuine authentication/authorisation failure.
 
-    The old test was `"401" in str(e)`, which also matches prices, quantities,
-    UUIDs and Alpaca's own business codes — 40310000 (insufficient qty) contains
-    '403'. A false positive here calls emergency_flatten. Prefer the HTTP status
-    the SDK attaches; fall back to the digits only alongside the words."""
+    Alpaca's code 40110000 ("request is not authorized") is the credentials
+    refusal. Plain digits are NOT enough: 40310000 (insufficient qty) contains
+    '403', and 403 is also used for order-level refusals with a 4031xxxx code."""
+    s = str(e)
+    low = s.lower()
+    if "40110000" in s or "request is not authorized" in low:
+        return True
+    business_403 = re.search(r'"code"\s*:\s*403\d{5}', s)
     code = getattr(e, "status_code", None)
     if code in (401, 403):
-        # Alpaca also answers 403 for order-level refusals (insufficient qty /
-        # buying power) that carry a 4031xxxx business code. Those are not auth.
-        return not re.search(r'"code"\s*:\s*403\d{5}', str(e))
-    s = str(e).lower()
-    return bool(re.search(r"\b(401|403)\b", s)) and ("unauthorized" in s or "forbidden" in s) \
-        and not re.search(r'"code"\s*:\s*403\d{5}', s)
+        return not business_403
+    return bool(re.search(r"\b(401|403)\b", low)) and ("unauthorized" in low or "forbidden" in low) \
+        and not business_403
+
+
+def note_auth_failure(e, where=""):
+    """Alpaca is rejecting the credentials. Alert (rate-limited), never flatten:
+    a position cannot be closed with credentials that Alpaca refuses."""
+    now = time.time()
+    with auth_lock:
+        auth_state["failures"] += 1
+        if auth_state["ok"]:
+            auth_state["ok"] = False
+            auth_state["since"] = now
+        should_alert = now - auth_state["last_alert"] >= AUTH_ALERT_INTERVAL
+        if should_alert:
+            auth_state["last_alert"] = now
+    if should_alert:
+        send_alert(
+            f"[CRIT] ALPACA REJECTED THE API CREDENTIALS{(' (' + where + ')') if where else ''}: {e}. "
+            f"The bot is talking to the {MODE} endpoint. Check LIVE_TRADING (True = live, anything else "
+            f"= paper) and that APCA_API_KEY_ID / APCA_API_SECRET_KEY are the {MODE} pair. NOTHING is "
+            f"being flattened or traded; retrying with backoff. Check Alpaca by hand for open positions."
+        )
+
+
+def note_auth_ok():
+    with auth_lock:
+        was_bad = not auth_state["ok"]
+        since = auth_state["since"]
+        auth_state["ok"] = True
+        auth_state["since"] = None
+        auth_state["failures"] = 0
+    if was_bad:
+        mins = (time.time() - since) / 60 if since else 0
+        send_alert(f"[RECOVERED] Alpaca accepted the credentials again after {mins:.1f} min.")
+
+
+def auth_ok():
+    with auth_lock:
+        return auth_state["ok"]
 
 
 def _status_name(order):
-    """Order status as a bare lowercase word. str() of an Alpaca status enum is
-    'OrderStatus.CANCELED', which never equals 'canceled'."""
+    """Order status as a bare lowercase word ('OrderStatus.CANCELED' -> 'canceled')."""
     return str(getattr(order, "status", "")).lower().split(".")[-1]
 
 
-def send_alert(message):
-    logger.info(f"ALERT: {message}")
-
-
-def emergency_flatten():
-    send_alert("[CRIT] Emergency Flatten Triggered!")
-    try:
-        trading_client.close_all_positions(cancel_orders=True)
-    except Exception as e:
-        logger.error(f"Flattening failed: {e}")
-    finally:
-        manager_status["is_alive"] = False
-
-
+# ============================================================
+# TIME WINDOWS
+# ============================================================
 def _in_window(start_str, end_str):
-    """True if now (New York) falls inside start..end, END MINUTE INCLUSIVE.
+    """True if now (New York) is inside start..end, END MINUTE INCLUSIVE.
 
-    The comparison is made at MINUTE resolution. The window strings are HH:MM,
-    which parse to a time with zero seconds, so comparing the raw clock against
-    them made the end boundary 'HH:MM:00' exactly: a premarket window ending
-    09:29 refused an alert arriving at 09:29:01, and the bracket window ending
-    11:35 refused one at 11:35:01. Pine alerts fire on BAR CLOSE, which lands a
-    second or two past the minute, so the last bar of every window was lost.
-    Truncating the clock to the minute makes 09:29 mean 09:29:00-09:29:59.
-    """
+    Compared at minute resolution: Pine alerts fire on bar close, a second or
+    two past the minute, so an end of 09:29 must accept 09:29:59."""
     now_ny = datetime.now(NY_TZ).time().replace(second=0, microsecond=0)
     start = datetime.strptime(start_str, "%H:%M").time()
     end = datetime.strptime(end_str, "%H:%M").time()
@@ -755,39 +502,25 @@ def within_premarket_window():
 
 
 def within_regular_session():
-    """True during the regular session, when market orders are accepted.
-
-    Distinct from within_trading_window(), which is the narrow 09:35-11:35
-    slice where this bot is allowed to OPEN bracket trades. Closing is allowed
-    across the whole session, so the two must not share a window.
-    """
+    """Market orders are accepted (distinct from the narrower bracket-entry window)."""
     return _in_window(REGULAR_SESSION_START, REGULAR_SESSION_END)
 
 
+# ============================================================
+# PRICE / SIZE HELPERS
+# ============================================================
 def round_tick(price):
-    """Alpaca requires whole-cent prices at or above $1; sub-penny is only
-    valid below it. An unconditional 4-decimal round silently broke the
-    trailing stop on RDAC (~$18) -- every replace was rejected for a
-    sub-penny increment, so the stop stayed frozen while the position ran."""
+    """Whole cents at or above $1; sub-penny only below it."""
     tick = 0.01 if price >= 1.0 else 0.0001
     return round(round(price / tick) * tick, 4)
 
 
 def size_position(entry_limit, size_pct, buying_power, equity):
-    """How many shares to buy: a percentage of account EQUITY.
+    """Shares to buy: a percentage of account EQUITY, bounded by buying power.
 
-    Returns (qty, note) where note is a one-line explanation for the log, so
-    the reasoning behind every size is recoverable afterwards.
-
-    size_pct is whatever the Pine script's dropdown sent. Missing, malformed,
-    zero/negative or over 100 -> DEFAULT_SIZE_PCT, and the note says so. The
-    result is always clamped by MAX_POSITION_PCT and by 98% of buying power, so
-    it can never ask the broker for more than the account can pay for.
-
-    The stop distance plays no part in the size. A wider stop is a bigger dollar
-    loss at the same size_pct.
-    """
-    pct = None
+    Returns (qty, note). Missing/malformed/zero/over-100 size_pct falls back to
+    DEFAULT_SIZE_PCT and the note says so. Always clamped by MAX_POSITION_PCT
+    and by 98% of buying power."""
     try:
         pct = float(size_pct)
     except (TypeError, ValueError):
@@ -819,13 +552,30 @@ def size_position(entry_limit, size_pct, buying_power, equity):
     return qty, note
 
 
-def get_open_orders(symbol=None, nested=True):
-    """Open orders, nested by default.
+def position_value(p):
+    try:
+        return abs(float(getattr(p, "market_value", 0) or 0))
+    except (TypeError, ValueError):
+        return 0.0
 
-    CONFIRMED LIVE 24 Aug: with nested=False the query returned ONLY the
-    take-profit LIMIT leg -- the stop leg was absent, yet demonstrably alive.
-    Alpaca returns the bracket's OCO siblings as LEGS of one another rather
-    than as separate top-level orders, so a flat query silently loses one."""
+
+def is_dust(p):
+    """A fractional position worth less than DUST_POSITION_MAX_VALUE."""
+    try:
+        qty = abs(float(p.qty))
+    except (TypeError, ValueError):
+        return False
+    value = position_value(p)
+    return qty < 1 and 0 < value < DUST_POSITION_MAX_VALUE
+
+
+# ============================================================
+# ORDER / POSITION HELPERS
+# ============================================================
+def get_open_orders(symbol=None, nested=True):
+    """Open orders, nested by default. With nested=False the query returned only
+    the take-profit leg of a bracket (confirmed live 24 Aug): Alpaca returns OCO
+    siblings as LEGS of one another, so a flat query silently loses one."""
     if symbol:
         f = GetOrdersRequest(status=QueryOrderStatus.OPEN, symbols=[symbol], nested=nested)
     else:
@@ -834,7 +584,7 @@ def get_open_orders(symbol=None, nested=True):
 
 
 def flatten_orders(orders):
-    """Walks an order list and yields every order AND every nested leg."""
+    """Walks an order list and returns every order AND every nested leg."""
     seen = set()
     out = []
 
@@ -861,9 +611,8 @@ def _is_live(order):
 
 
 def _get_primary_stop_orders(symbol):
-    """The live STOP order(s) for a symbol. Tries the remembered leg id
-    FIRST, because the list endpoint drops the stop sibling once the entry
-    fills."""
+    """Live STOP order(s) for a symbol. Tries the remembered leg id first,
+    because the list endpoint drops the stop sibling once the entry fills."""
     with stop_leg_lock:
         leg_id = stop_leg_ids.get(symbol)
 
@@ -891,8 +640,8 @@ def _get_primary_stop_orders(symbol):
 
 
 def get_stop_orders(symbol):
-    """Every live STOP for the symbol: the original bracket's leg plus any leg created to protect an ADD.
-    A stop_update ratchets all of them, so the whole position trails together."""
+    """Every live STOP: the original bracket's leg plus any leg protecting an
+    ADD. A stop_update ratchets all of them."""
     stops = list(_get_primary_stop_orders(symbol))
     seen = {str(o.id) for o in stops}
     with stop_leg_lock:
@@ -912,8 +661,8 @@ def get_stop_orders(symbol):
 
 
 def position_count_safe():
-    """Open position count, or -1 if it cannot be determined. Used by the EOD
-    flatten, which must not mark the day complete on a failed lookup."""
+    """Open position count, or -1 if it cannot be determined (EOD must not mark
+    the day complete on a failed lookup)."""
     try:
         return len(trading_client.get_all_positions())
     except Exception as e:
@@ -922,9 +671,9 @@ def position_count_safe():
 
 
 def open_exposure_count():
-    """How many slots are consumed: open positions plus resting unfilled
+    """Slots consumed: open positions (dust excluded) plus resting unfilled
     entries, counted as distinct symbols."""
-    symbols = {p.symbol for p in trading_client.get_all_positions()}
+    symbols = {p.symbol for p in trading_client.get_all_positions() if not is_dust(p)}
     for o in flatten_orders(get_open_orders()):
         if o.side == OrderSide.BUY:
             symbols.add(o.symbol)
@@ -936,6 +685,13 @@ def get_position(symbol):
         if p.symbol == symbol:
             return p
     return None
+
+
+def position_gone(symbol):
+    try:
+        return get_position(symbol) is None
+    except Exception:
+        return False
 
 
 def retry_replace_order(order_id, replace_request, retries=3, delay=1.0):
@@ -961,11 +717,9 @@ def retry_cancel_order(order_id, retries=3, delay=1.0):
 
 
 def cancel_resting_legs(symbol):
-    """Cancels every open order for a symbol before a manual close.
-
-    This ordering is the AMIX fix. Calling close_position() while a bracket
-    sibling still rests at the exchange leaves a stray order that can fire
-    later against a position that no longer exists."""
+    """Cancels every open order for a symbol before a close. Closing while a
+    bracket sibling still rests leaves a stray order that can fire later
+    against a position that no longer exists (AMIX)."""
     cancelled = 0
     try:
         for o in flatten_orders(get_open_orders(symbol)):
@@ -977,8 +731,8 @@ def cancel_resting_legs(symbol):
     except Exception as e:
         logger.warning(f"Could not list open orders for {symbol}: {e}")
 
-    # The list endpoint can drop a stop sibling once its parent has filled, so also cancel any stop legs created to
-    # protect an ADD by their remembered ids. A leg that is already gone just raises and is ignored.
+    # The list endpoint can drop a stop sibling once its parent has filled, so
+    # also cancel any ADD-protection stop legs by their remembered ids.
     with stop_leg_lock:
         add_ids = list(add_stop_leg_ids.get(symbol, []))
     for lid in add_ids:
@@ -991,9 +745,8 @@ def cancel_resting_legs(symbol):
 
 
 def verify_legs_cancelled(symbol, timeout_s=3.0, poll_s=0.4):
-    """Polls until no open SELL order or leg remains for the symbol.
-    Bounded on purpose: waiting indefinitely would be worse than a stray
-    order, because the position stays open the whole time."""
+    """Polls until no open SELL order or leg remains. Bounded on purpose:
+    waiting indefinitely would be worse than a stray order."""
     deadline = time.time() + timeout_s
     remaining = []
     while True:
@@ -1009,16 +762,9 @@ def verify_legs_cancelled(symbol, timeout_s=3.0, poll_s=0.4):
         time.sleep(poll_s)
 
 
-def position_gone(symbol):
-    try:
-        return get_position(symbol) is None
-    except Exception:
-        return False
-
-
 def close_position_with_retry(symbol, reason, attempts=3, delay=1.0):
-    """Closes a position, retrying on failure. A close that fails AFTER the
-    legs were cancelled leaves an unprotected position."""
+    """Closes a position, retrying on failure. A close that fails AFTER the legs
+    were cancelled leaves an unprotected position."""
     for attempt in range(1, attempts + 1):
         try:
             trading_client.close_position(symbol)
@@ -1041,6 +787,9 @@ def close_position_with_retry(symbol, reason, attempts=3, delay=1.0):
     return False
 
 
+# ============================================================
+# EXIT STATE
+# ============================================================
 def set_active_exit(symbol, order_id, limit_price):
     with exit_state_lock:
         active_exit[symbol] = (order_id, limit_price)
@@ -1055,16 +804,15 @@ def clear_active_exit(symbol, order_id=None):
 
 
 def exit_superseded(symbol, order_id):
-    """True if a newer exit has replaced this one (a replace cancels the old)."""
+    """True if a newer exit has replaced this one."""
     with exit_state_lock:
         cur = active_exit.get(symbol)
     return cur is not None and cur[0] != order_id
 
 
 def get_working_exit(symbol):
-    """(order_id, limit) of the extended-hours exit still resting for the
-    symbol, or None. A partially filled exit is still working: it keeps its
-    unfilled remainder resting."""
+    """(order_id, limit) of the extended-hours exit still resting, or None. A
+    partially filled exit is still working."""
     with exit_state_lock:
         cur = active_exit.get(symbol)
     if not cur or cur[0] == EXIT_REPLACING:
@@ -1089,12 +837,9 @@ def exit_lock_for(symbol):
 
 
 def summarize_exit_fills(orders, opened_at):
-    """Sums EVERY sell fill since the position opened.
-
-    A close can be several orders: partial fills, a cancelled-and-replaced exit,
-    duplicate exits. Counting one of them is how VWAV logged -$0.58 for a trade
-    that lost $4.32. Returns (qty, avg_price, n_orders, order_types, last_fill_time).
-    """
+    """Sums EVERY sell fill since the position opened (a close can be several
+    orders: partial fills, a replaced exit, duplicate exits).
+    Returns (qty, avg_price, n_orders, order_types, last_fill_time)."""
     total_qty = 0.0
     total_val = 0.0
     n = 0
@@ -1129,13 +874,8 @@ def summarize_exit_fills(orders, opened_at):
 
 
 def watch_exit_fill(symbol, order_id, want_qty, reason):
-    """Follows an extended-hours exit until it fills, dies, or times out.
-
-    A LIMIT can rest unfilled. Without this the bot would report "exit sent"
-    and go quiet while the position was still open — the operator would
-    believe they were flat, which is worse than never having tried, because
-    they would stop watching.
-    """
+    """Follows an extended-hours exit until it fills, dies, or times out. A LIMIT
+    can rest unfilled; without this the operator would believe they were flat."""
     deadline = time.time() + EXIT_FILL_TIMEOUT
     while time.time() < deadline:
         time.sleep(5)
@@ -1161,7 +901,7 @@ def watch_exit_fill(symbol, order_id, want_qty, reason):
 
         if status in ("canceled", "cancelled", "rejected", "expired"):
             if exit_superseded(symbol, order_id):
-                return          # replaced by a more aggressive exit; that one has its own watcher
+                return
             clear_active_exit(symbol, order_id)
             if position_gone(symbol):
                 unmark_manual(symbol)
@@ -1197,14 +937,10 @@ def watch_exit_fill(symbol, order_id, want_qty, reason):
 
 
 def close_position_extended(symbol, qty, limit_price, reason):
-    """Closes a position outside regular hours with a marketable SELL LIMIT.
-
-    close_position() submits a MARKET order and Alpaca refuses those in
-    extended hours, so it cannot work here. limit_price is whatever the Pine
-    script sent — already discounted below the signal bar's close so it is
-    marketable. This function makes no price judgement of its own, in keeping
-    with the rest of the file.
-    """
+    """Closes a position outside regular hours with a marketable SELL LIMIT
+    (close_position() submits a MARKET order, which Alpaca refuses in extended
+    hours). limit_price comes from the Pine script, already discounted below the
+    bar low so it is marketable; this function makes no price judgement."""
     try:
         sell = LimitOrderRequest(
             symbol=symbol,
@@ -1227,7 +963,6 @@ def close_position_extended(symbol, qty, limit_price, reason):
         f"[EXIT] {symbol} — extended-hours SELL LIMIT {qty} sh @ ${round_tick(limit_price)} "
         f"({reason}) | Order ID: {placed.id} | NOT a market order — watching it fill"
     )
-
     threading.Thread(
         target=watch_exit_fill, args=(symbol, placed.id, qty, reason), daemon=True
     ).start()
@@ -1235,35 +970,15 @@ def close_position_extended(symbol, qty, limit_price, reason):
 
 
 # ============================================================
-# Position manager — housekeeping only.
+# STOP RE-ARM (naked-position watchdog)
 # ============================================================
 def rearm_stop(position):
-    """Puts a standalone STOP back under a bracket position that has lost its leg.
+    """Puts a standalone STOP back under a bracket position that lost its leg.
 
-    Called by the naked-position watchdog, which until now only printed [CRIT]
-    and watched. It is deliberately indifferent to HOW the stop went missing —
-    a cancelled bracket parent (AMOD, 2 Oct), a leg rejected at the broker, a
-    manual cancel in the Alpaca UI. The position is equally naked in all three.
-
-    Three outcomes, and the alert says which:
-
-      RESTORED   the remembered level is still below price, so a plain stop
-                 goes back exactly where it was.
-
-      BREACHED   price has ALREADY passed the level while unprotected. The
-                 stop cannot be placed where it belonged — Alpaca refuses a
-                 sell stop above market — so one goes just under the current
-                 price instead. That books a worse exit than the stop would
-                 have, and it is still the better of the two available
-                 outcomes, because the alternative is no protection at all.
-
-      GAVE UP    MAX_REARM_ATTEMPTS exhausted. Keeps alerting; does not retry
-                 forever against a symbol the broker will not accept.
-
-    It never closes a position. Re-arming is a safety net, not a trading
-    decision, and an automatic market-out while the operator is asleep is a
-    bigger action than this should ever take on its own.
-    """
+    Indifferent to HOW the stop went missing (cancelled bracket parent, rejected
+    leg, manual cancel). Outcomes: RESTORED at the remembered level; BREACHED
+    (price already passed it, so the stop goes just under market); or GAVE UP
+    after MAX_REARM_ATTEMPTS. It never closes a position."""
     symbol = position.symbol
     if not REARM_STOP:
         return
@@ -1291,8 +1006,6 @@ def rearm_stop(position):
 
     source = "remembered"
     if want is None or want <= 0:
-        # No remembered level — an entry from a previous boot, most likely.
-        # A stop at a sane distance beats no stop while someone is asleep.
         want = entry * (1.0 - REARM_FALLBACK_PCT / 100.0)
         source = f"fallback {REARM_FALLBACK_PCT:.0f}% under entry"
 
@@ -1305,21 +1018,36 @@ def rearm_stop(position):
         send_alert(f"[CRIT] {symbol} re-arm price computed as ${want} — cannot place a stop. Unprotected.")
         return
 
+    def _submit(price):
+        return trading_client.submit_order(StopOrderRequest(
+            symbol=symbol, qty=qty, side=OrderSide.SELL,
+            time_in_force=TimeInForce.DAY, stop_price=price,
+        ))
+
     rearm_attempts[symbol] = tries + 1
     try:
-        placed = trading_client.submit_order(StopOrderRequest(
-            symbol=symbol,
-            qty=qty,
-            side=OrderSide.SELL,
-            time_in_force=TimeInForce.DAY,
-            stop_price=want,
-        ))
+        placed = _submit(want)
     except Exception as e:
-        send_alert(
-            f"[CRIT] {symbol} re-arm FAILED (attempt {tries + 1}/{MAX_REARM_ATTEMPTS}) — {e}. "
-            f"Position of {qty} sh is UNPROTECTED."
-        )
-        return
+        # The position's price can be a few seconds stale. Alpaca's refusal
+        # carries the live market_price, so retry once just under that.
+        m = re.search(r'"market_price"\s*:\s*"([\d.]+)"', str(e))
+        if m and "stop price must be less than current price" in str(e):
+            try:
+                want = round_tick(float(m.group(1)) * (1.0 - REARM_BREACH_PAD_PCT / 100.0))
+                breached = True
+                placed = _submit(want)
+            except Exception as e2:
+                send_alert(
+                    f"[CRIT] {symbol} re-arm FAILED (attempt {tries + 1}/{MAX_REARM_ATTEMPTS}) — {e2}. "
+                    f"Position of {qty} sh is UNPROTECTED."
+                )
+                return
+        else:
+            send_alert(
+                f"[CRIT] {symbol} re-arm FAILED (attempt {tries + 1}/{MAX_REARM_ATTEMPTS}) — {e}. "
+                f"Position of {qty} sh is UNPROTECTED."
+            )
+            return
 
     with stop_leg_lock:
         stop_leg_ids[symbol] = placed.id
@@ -1341,16 +1069,21 @@ def rearm_stop(position):
         )
 
 
+# ============================================================
+# POSITION MANAGER — housekeeping only
+# ============================================================
 def position_manager_loop():
     last_equity_log = 0.0
     eod_flatten_triggered_date = None
     last_eod_failure_alert = 0.0
     last_orders_debug = 0.0
     last_orders_snapshot = None
+    auth_fail_count = 0
 
     open_positions_tracked = {}
     cancel_requested_order_ids = set()
     manual_reminder_sent = set()
+    dust_logged = set()
 
     while True:
         try:
@@ -1359,25 +1092,11 @@ def position_manager_loop():
             now = time.time()
             now_ny_dt = datetime.now(NY_TZ)
 
-            # EOD flatten, keyed off the NEW YORK date: the operator is in
-            # Melbourne where one US session spans two local dates, so a
-            # local-date key would roll over mid-session.
-            #
-            # This also catches a manual premarket position the operator
-            # forgot about, which is the main automated backstop those
-            # entries have.
-            #
-            # WHY NOT close_all_positions(cancel_orders=True): it did not
-            # reliably cancel first. Confirmed live 22 Sep — TOPS held 420
-            # shares behind a live bracket (take-profit at 3.20, stop at
-            # 0.8773). The market sell was submitted at 16:00 ET and filled
-            # ZERO, because the resting legs still reserved the shares. The
-            # position carried overnight.
-            #
-            # So the flatten now does per-symbol what the manual exit path
-            # already does and has been proven on: cancel the legs, verify
-            # they are gone, then close with retries. It also starts earlier,
-            # so there is room to retry while the market is still open.
+            # EOD flatten, keyed off the NEW YORK date (the operator is in
+            # Melbourne, where one US session spans two local dates). Per symbol:
+            # cancel the legs, verify they are gone, then close with retries —
+            # close_all_positions did not reliably cancel first (TOPS, 22 Sep: a
+            # market sell filled ZERO because the legs reserved the shares).
             current_date_str = now_ny_dt.strftime("%Y-%m-%d")
             eod_target_time = datetime.strptime(EOD_FLATTEN_TIME, "%H:%M").time()
 
@@ -1385,6 +1104,8 @@ def position_manager_loop():
                 try:
                     eod_positions = trading_client.get_all_positions()
                 except Exception as e:
+                    if is_auth_error(e):
+                        raise
                     eod_positions = None
                     if time.time() - last_eod_failure_alert >= 60:
                         send_alert(f"[CRIT] EOD could not list positions: {e} — retrying.")
@@ -1417,8 +1138,6 @@ def position_manager_loop():
                         else:
                             all_flat = False
 
-                    # Cancel anything still resting once the positions are out:
-                    # unfilled entries, orphaned legs.
                     try:
                         leftovers = flatten_orders(get_open_orders())
                         for o in leftovers:
@@ -1431,8 +1150,7 @@ def position_manager_loop():
                     except Exception as e:
                         logger.warning(f"[EOD] could not list open orders: {e}")
 
-                    # Only mark the day done when the account is actually flat,
-                    # so a failure keeps retrying instead of being forgotten.
+                    # Only mark the day done when the account is actually flat.
                     if all_flat and position_count_safe() == 0:
                         send_alert("[EOD] Account is flat.")
                         time.sleep(3)
@@ -1455,6 +1173,8 @@ def position_manager_loop():
                     logger.info(f"ACCOUNT EQUITY: ${equity:.2f} | Buying Power: ${bp:.2f}{note}")
                     last_equity_log = now
                 except Exception as e:
+                    if is_auth_error(e):
+                        raise
                     logger.warning(f"Failed to log account equity: {e}")
 
             with force_close_lock:
@@ -1472,7 +1192,24 @@ def position_manager_loop():
                 except Exception as e:
                     logger.warning(f"Force-close retry failed for {sym}: {e}")
 
-            positions = trading_client.get_all_positions()
+            all_positions = trading_client.get_all_positions()
+            auth_fail_count = 0
+            note_auth_ok()
+
+            # Fractional dust does not use a slot, is not tracked, and does not
+            # trigger the watchdog. EOD flatten (above) still closes it.
+            positions = []
+            for p in all_positions:
+                if is_dust(p):
+                    if p.symbol not in dust_logged:
+                        dust_logged.add(p.symbol)
+                        logger.info(
+                            f"[DUST] {p.symbol} qty {p.qty} (~${position_value(p):.2f}) is below "
+                            f"${DUST_POSITION_MAX_VALUE:g} — ignored (no slot, no tracking, no watchdog)"
+                        )
+                else:
+                    positions.append(p)
+                    dust_logged.discard(p.symbol)
             current_symbols = {p.symbol for p in positions}
 
             # Close detection.
@@ -1497,7 +1234,6 @@ def position_manager_loop():
                         exit_qty, exit_avg, exit_n, exit_types, exit_last = summarize_exit_fills(
                             recent, info["opened_at"]
                         )
-                        # Done once everything that was held is accounted for.
                         if exit_qty >= peak - 0.5 or attempt == 2:
                             break
                         time.sleep(1.5)
@@ -1509,11 +1245,11 @@ def position_manager_loop():
                         pl_pct = ((exit_price / info["entry_price"]) - 1) * 100
                         exit_time = exit_last.astimezone(NY_TZ).strftime("%H:%M:%S") if exit_last else "?"
                         tag = "[WIN]" if pl >= 0 else "[LOSS]"
-                        short = f" | WARNING: sold {qty:.0f} of {peak:.0f} sh — fills not all visible yet" \
+                        short = f" | WARNING: sold {qty:g} of {peak:g} sh — fills not all visible yet" \
                             if qty < peak - 0.5 else ""
                         logger.info(
                             f"{tag} {symbol} [{sig}] entry ${info['entry_price']:.4f} -> "
-                            f"exit ${exit_price:.4f} @ {exit_time} ET | qty {qty:.0f} | "
+                            f"exit ${exit_price:.4f} @ {exit_time} ET | qty {qty:g} | "
                             f"P/L: ${pl:.2f} ({pl_pct:+.2f}%) | exit: {'/'.join(sorted(exit_types))} "
                             f"({exit_n} order(s)){short}"
                         )
@@ -1526,10 +1262,12 @@ def position_manager_loop():
                                 s["losses"] += 1
                     else:
                         logger.info(
-                            f"[?] {symbol} [{sig}] closed | qty {info['qty']:.0f} | "
+                            f"[?] {symbol} [{sig}] closed | qty {info['qty']:g} | "
                             f"(exit fill details unavailable after 3 attempts)"
                         )
                 except Exception as e:
+                    if is_auth_error(e):
+                        raise
                     logger.warning(f"Could not log close summary for {symbol}: {e}")
 
                 symbol_error_counts[symbol] = 0
@@ -1553,20 +1291,16 @@ def position_manager_loop():
                         "peak_qty": float(p.qty),
                     }
                 else:
-                    open_positions_tracked[p.symbol]["peak_qty"] = max(
-                        open_positions_tracked[p.symbol].get("peak_qty", 0.0), float(p.qty)
-                    )
-                    open_positions_tracked[p.symbol]["qty"] = float(p.qty)
-                    open_positions_tracked[p.symbol]["entry_price"] = float(p.avg_entry_price)
+                    tracked = open_positions_tracked[p.symbol]
+                    tracked["peak_qty"] = max(tracked.get("peak_qty", 0.0), float(p.qty))
+                    tracked["qty"] = float(p.qty)
+                    tracked["entry_price"] = float(p.avg_entry_price)
 
             all_open_orders = flatten_orders(get_open_orders())
 
-            # Naked-position watchdog.
-            #
-            # A BRACKET position with no live stop is an emergency and keeps
-            # alerting. A MANUAL position has no stop by design, so it gets
-            # ONE reminder instead — the operator already knows, and an alert
-            # that fires every cycle is an alert nobody reads.
+            # Naked-position watchdog. A BRACKET position with no live stop is an
+            # emergency and keeps alerting; a MANUAL position has no stop by
+            # design and gets ONE reminder.
             for p in positions:
                 if is_manual(p.symbol):
                     if p.symbol not in manual_reminder_sent:
@@ -1598,9 +1332,7 @@ def position_manager_loop():
                 if sym not in current_symbols:
                     forget_stop_price(sym)
 
-            # [ORDERS] only when something actually changes, plus a heartbeat
-            # every ORDERS_HEARTBEAT_SECONDS. Printing it every cycle buried
-            # the lines that matter under hundreds of identical snapshots.
+            # [ORDERS] prints when it CHANGES, plus a heartbeat.
             if positions:
                 stop_orders = [o for o in all_open_orders if o.type == OrderType.STOP]
                 snapshot = (
@@ -1633,12 +1365,9 @@ def position_manager_loop():
                     age = (datetime.now(timezone.utc) - o.created_at).total_seconds()
                     if age >= ENTRY_ORDER_TIMEOUT_SECONDS and o.id not in cancel_requested_order_ids:
                         # A PARTIALLY filled bracket is the dangerous case:
-                        # cancelling the parent takes the stop leg with it and
-                        # leaves the filled shares naked (AMOD, 2 Oct). The
-                        # cancel still happens — leaving it open invites a late
-                        # fill at a stale price hours later — but the watchdog
-                        # is primed to re-arm on the very next cycle instead of
-                        # waiting for its usual second strike.
+                        # cancelling the parent takes the stop leg with it (AMOD,
+                        # 2 Oct). The cancel still happens, but the watchdog is
+                        # primed to re-arm on the very next cycle.
                         try:
                             part = int(float(getattr(o, "filled_qty", 0) or 0))
                         except (TypeError, ValueError):
@@ -1646,13 +1375,9 @@ def position_manager_loop():
                         try:
                             retry_cancel_order(o.id)
                             cancel_requested_order_ids.add(o.id)
-                            # An entry that never fills never closes, so
-                            # without this the tag and the manual flag leak
-                            # and mislabel the next trade on that symbol.
                             if part < 1 and o.symbol in current_symbols:
-                                # A stale unfilled ADD on a position that IS open. The position, its owner tag and its
-                                # manual flag are real and must stay; only the add is abandoned, and a new add may be
-                                # attempted later.
+                                # A stale unfilled ADD on an open position: only
+                                # the add is abandoned; a new add may be tried.
                                 with added_lock:
                                     added_symbols.discard(o.symbol)
                                 send_alert(
@@ -1681,12 +1406,22 @@ def position_manager_loop():
                                     f"position is real."
                                 )
                         except Exception as e:
+                            if is_auth_error(e):
+                                raise
                             send_alert(f"[CRIT] Failed to cancel stale entry {o.id} for {o.symbol}: {e}")
 
         except Exception as e:
             if is_auth_error(e):
-                emergency_flatten()
-                break
+                # Credentials refused: alert once, back off, retry. NEVER flatten.
+                note_auth_failure(e, "position manager")
+                auth_fail_count += 1
+                backoff = min(AUTH_BACKOFF_MAX, 5 * (2 ** min(auth_fail_count - 1, 4)))
+                end = time.time() + backoff
+                while time.time() < end:
+                    manager_status["last_heartbeat"] = time.time()
+                    manager_status["is_alive"] = True
+                    time.sleep(1)
+                continue
             logger.warning(f"Transient error in position manager: {e}. Retrying...")
 
         time.sleep(2)
@@ -1699,10 +1434,44 @@ def position_manager():
         except Exception as e:
             logger.exception(f"Position manager crashed: {e}")
             manager_status["is_alive"] = False
-            time.sleep(5)
+        time.sleep(5)
+
+
+def verify_account_on_boot():
+    """Logs which endpoint the bot is on and the account facts that matter for
+    live trading. Runs in the background so a slow Alpaca cannot block boot."""
+    for attempt in range(1, 4):
+        try:
+            a = trading_client.get_account()
+            note_auth_ok()
+            mult = str(getattr(a, "multiplier", "?"))
+            cash_acct = mult in ("1", "1.0")
+            logger.info(
+                f"[BOOT] Connected to Alpaca {MODE}. status={getattr(a, 'status', '?')} "
+                f"equity=${float(a.equity):.2f} cash=${float(getattr(a, 'cash', 0) or 0):.2f} "
+                f"buying_power=${float(a.buying_power):.2f} multiplier={mult} "
+                f"({'CASH account, no margin: spends settled cash only' if cash_acct else 'margin account'}) "
+                f"day_trades={getattr(a, 'daytrade_count', '?')} pdt={getattr(a, 'pattern_day_trader', '?')}"
+            )
+            if getattr(a, "trading_blocked", False) or getattr(a, "account_blocked", False):
+                send_alert(
+                    f"[CRIT] Alpaca reports this account is BLOCKED (trading_blocked="
+                    f"{getattr(a, 'trading_blocked', '?')}, account_blocked={getattr(a, 'account_blocked', '?')}) — "
+                    f"entries will be refused."
+                )
+            if getattr(a, "pattern_day_trader", False):
+                send_alert("[CRIT] Alpaca flags this account as a PATTERN DAY TRADER — check its day-trade limits.")
+            return
+        except Exception as e:
+            if is_auth_error(e):
+                note_auth_failure(e, "startup check")
+            else:
+                logger.warning(f"[BOOT] account check {attempt}/3 failed: {e}")
+            time.sleep(5 * attempt)
 
 
 threading.Thread(target=position_manager, daemon=True).start()
+threading.Thread(target=verify_account_on_boot, daemon=True).start()
 
 
 def handle_shutdown(signum, frame):
@@ -1714,76 +1483,46 @@ signal.signal(signal.SIGINT, handle_shutdown)
 signal.signal(signal.SIGTERM, handle_shutdown)
 
 
+def note_if_auth(e, where):
+    if is_auth_error(e):
+        note_auth_failure(e, where)
+
+
 def log_startup_config():
     logger.info(
-        f"[CONFIG] bracket_window={TRADING_WINDOW_START}-{TRADING_WINDOW_END} ET | "
+        f"[CONFIG] mode={MODE} | bracket_window={TRADING_WINDOW_START}-{TRADING_WINDOW_END} ET | "
         f"premarket_manual_window={PREMARKET_WINDOW_START}-{PREMARKET_WINDOW_END} ET | "
         f"max_concurrent={MAX_CONCURRENT_POSITIONS} | max_stop_dist={MAX_STOP_DISTANCE_PCT}% | "
         f"entry_timeout={ENTRY_ORDER_TIMEOUT_SECONDS}s | eod_flatten={EOD_FLATTEN_TIME} ET | "
-        f"min_stop_gap=${MIN_STOP_GAP:.2f} | orders_heartbeat={ORDERS_HEARTBEAT_SECONDS}s | "
-        f"default_signal_tag={DEFAULT_SIGNAL_TAG}"
+        f"min_stop_gap=${MIN_STOP_GAP:.2f} | dust<${DUST_POSITION_MAX_VALUE:g}"
     )
     logger.info(
-        f"[CONFIG] sizing=% OF ACCOUNT EQUITY | size_pct comes from the Pine script's dropdown in every entry | "
-        f"position ceiling {MAX_POSITION_PCT:g}% of equity (includes an add) | qty = "
-        f"min(equity x size_pct, 98% of buying power) / entry_limit | the stop distance does NOT "
-        f"change the size, so the dollar loss at a stop is size_pct x stop distance"
-    )
-    logger.info(
-        f"[CONFIG] sizing fallback: an entry with no usable size_pct (an alert built from an older script) "
-        f"is sized at DEFAULT_SIZE_PCT={DEFAULT_SIZE_PCT:g}% and logged as such."
+        f"[CONFIG] sizing=% OF ACCOUNT EQUITY from the script's size_pct | ceiling {MAX_POSITION_PCT:g}% "
+        f"of equity (includes an add) | qty = min(equity x size_pct, 98% of buying power) / entry_limit | "
+        f"no usable size_pct -> DEFAULT_SIZE_PCT={DEFAULT_SIZE_PCT:g}%. The stop distance does NOT change "
+        f"the size."
     )
     logger.info(
         f"[CONFIG] signals allowed — manual/premarket: {', '.join(MANUAL_SIGNALS)} | "
-        f"bracket/RTH: {', '.join(BRACKET_SIGNALS)}. Anything else is rejected as "
-        f"SIGNAL_NOT_ALLOWED."
+        f"bracket/RTH: {', '.join(BRACKET_SIGNALS)}. Anything else is rejected as SIGNAL_NOT_ALLOWED."
     )
     logger.info(
-        f"[CONFIG] entry-bar volume floor (server-side): bracket/RTH "
+        f"[CONFIG] entry-bar volume floor: bracket/RTH "
         f"{'OFF' if MIN_ENTRY_VOLUME <= 0 else f'{MIN_ENTRY_VOLUME:,.0f} sh'} | manual/premarket "
-        f"{'OFF' if MANUAL_MIN_ENTRY_VOLUME <= 0 else f'{MANUAL_MIN_ENTRY_VOLUME:,.0f} sh'}. "
-        f"With a floor set, an entry that carries no 'vol' (an alert built from an old script) "
-        f"is rejected as VOL_MISSING."
+        f"{'OFF' if MANUAL_MIN_ENTRY_VOLUME <= 0 else f'{MANUAL_MIN_ENTRY_VOLUME:,.0f} sh'}. An entry "
+        f"with no 'vol' is rejected as VOL_MISSING when a floor is set."
     )
     logger.info(
-        f"[CONFIG] premarket routing: "
-        f"{'FORCED MANUAL' if PREMARKET_FORCE_MANUAL else 'payload decides'} — an entry inside "
-        f"{PREMARKET_WINDOW_START}-{PREMARKET_WINDOW_END} ET is handled as manual whatever legs it "
-        f"carries, because Alpaca cannot bracket before 09:30."
+        f"[CONFIG] premarket routing: {'FORCED MANUAL' if PREMARKET_FORCE_MANUAL else 'payload decides'} | "
+        f"ownership check: {'ON' if ENFORCE_SIGNAL_OWNERSHIP else 'OFF'} | "
+        f"add-once: {'ON' if ADD_ENABLED else 'OFF'} (x{ADD_SIZE_FRACTION:g}, fill timeout {ADD_FILL_TIMEOUT}s) | "
+        f"not-tradable retry: {'OFF' if NOT_TRADABLE_RETRY_SECONDS <= 0 else f'{NOT_TRADABLE_RETRY_SECONDS}s'}"
     )
     logger.info(
-        f"[CONFIG] exit/stop_update ownership check: "
-        f"{'ON' if ENFORCE_SIGNAL_OWNERSHIP else 'OFF'} — a tagged message is "
-        f"ignored unless it matches the signal that opened the position."
-    )
-    logger.info(
-        "[CONFIG] Manual premarket entries carry NO RESTING stop — Alpaca rejects stop "
-        "orders outside regular hours. Protection comes from an exit message instead: "
-        f"nothing rests, and a fresh marketable SELL LIMIT is sent the moment one arrives."
-    )
-    logger.info(
-        f"[CONFIG] exits: during {REGULAR_SESSION_START}-{REGULAR_SESSION_END} ET close at MARKET. "
-        f"Outside it, SELL LIMIT at the sender's exit_limit (extended_hours=True, TIF=DAY), "
-        f"watched for {EXIT_FILL_TIMEOUT}s and [CRIT] if it has not filled. An exit arriving "
-        f"outside regular hours with NO exit_limit is REFUSED, not guessed. EOD flatten at "
-        f"{EOD_FLATTEN_TIME} ET remains the last backstop."
-    )
-    logger.info(
-        "[CONFIG] window boundaries are compared at MINUTE resolution, end minute inclusive "
-        "(an end of 09:29 accepts an alert arriving at 09:29:59)."
-    )
-    if NOT_TRADABLE_RETRY_SECONDS > 0:
-        logger.info(
-            f"[CONFIG] not-tradable retry: ON — an entry refused with 'asset is not tradable' is retried "
-            f"every {NOT_TRADABLE_RETRY_INTERVAL:g}s for up to {NOT_TRADABLE_RETRY_SECONDS}s, each attempt a "
-            f"full re-run of every entry check at the ORIGINAL limit price. An exit for the symbol cancels it."
-        )
-    else:
-        logger.info("[CONFIG] not-tradable retry: OFF — a refused entry is logged as NOT_TRADABLE and dropped.")
-    logger.info(
-        "[CONFIG] exit handling: exits are serialised per symbol; an extended-hours exit that is already "
-        "working is left alone (EXIT_ALREADY_WORKING) unless a LOWER exit_limit arrives; the close P/L sums "
-        "every sell fill."
+        f"[CONFIG] exits: {REGULAR_SESSION_START}-{REGULAR_SESSION_END} ET at MARKET; outside it a SELL LIMIT "
+        f"at the sender's exit_limit (watched {EXIT_FILL_TIMEOUT}s). No exit_limit outside regular hours = "
+        f"REFUSED. EOD flatten {EOD_FLATTEN_TIME} ET is the last backstop. Credential failures alert, back "
+        f"off and retry; they never flatten."
     )
     if os.getenv("WEBHOOK_SECRET"):
         logger.info("[CONFIG] webhook secret: SET")
@@ -1792,14 +1531,11 @@ def log_startup_config():
 
 
 log_startup_config()
-logger.info(
-    f"[CONFIG] add-once: {'ON' if ADD_ENABLED else 'OFF'} — a second buy signal while in a position adds ONCE "
-    f"(size = {ADD_SIZE_FRACTION:g} x normal, capped so the combined position stays inside {MAX_POSITION_PCT:g}% of equity). "
-    f"An add flagged with no open position is handled as a normal entry. Bracket-route adds are protected by their own "
-    f"OCO after the fill (fill timeout {ADD_FILL_TIMEOUT}s)."
-)
 
 
+# ============================================================
+# ROUTES (read-only status)
+# ============================================================
 @app.route("/health", methods=["GET"])
 def health():
     alive = manager_status["is_alive"]
@@ -1811,6 +1547,8 @@ def health():
         positions_count = 0
     payload = {
         "alive": alive,
+        "mode": MODE,
+        "credentials_ok": auth_ok(),
         "build": BUILD_TAG,
         "heartbeat_age": round(heartbeat_age, 2),
         "positions": positions_count,
@@ -1835,25 +1573,51 @@ def signal_summary():
 
 
 # ============================================================
+# SIGNAL OWNERSHIP / WHITELIST
+# ============================================================
+def owns_position(symbol, data):
+    """Is the sender of this message the script that opened the position?
+
+    A Pine script cannot see whether its entry was accepted. If the bot rejected
+    it the script still believes it is in a trade and eventually sends an exit,
+    which would close whatever real position exists on the symbol (22 Sep: a
+    rejected KST RTH entry closed an unrelated premarket position in GRML).
+    Messages with no signal tag are allowed through. Returns (ok, reason)."""
+    if not ENFORCE_SIGNAL_OWNERSHIP:
+        return True, None
+
+    claimed = str(data.get("signal", "")).upper()
+    if not claimed:
+        return True, None
+
+    owner = pending_signal_types.get(symbol)
+    if owner is None:
+        return True, None
+
+    if claimed != owner:
+        return False, (
+            f"'{claimed}' does not own this position — it was opened by "
+            f"'{owner}'. Ignoring so a phantom position cannot close a real one"
+        )
+    return True, None
+
+
+def signal_allowed(signal_type, manual_mode):
+    allowed = MANUAL_SIGNALS if manual_mode else BRACKET_SIGNALS
+    if "*" in allowed:
+        return True
+    return any(signal_type.startswith(prefix) for prefix in allowed)
+
+
+# ============================================================
 # PREMARKET RESTING TARGET
 # ============================================================
 def arm_manual_take_profit(symbol, buy_order_id, tp_price, signal_type):
-    """Waits for a premarket BUY to fill, then rests a SELL LIMIT at the target.
-
-    Runs on its own daemon thread so the webhook returns immediately. Nothing
-    here can affect the entry — if every part of this fails, the position is
-    exactly what it would have been before this existed, and the alerts say so.
-
-    Two phases:
-
-      ARM    poll the buy until it is terminal or TP_ARM_TIMEOUT elapses, then
-             submit a sell for the quantity ACTUALLY filled. Never the quantity
-             ordered — a partial fill followed by a full-size sell is a short.
-
-      GUARD  keep watching. If the position goes to zero while the sell is
-             still open, CANCEL IT. Selling by hand and leaving the target
-             resting is how you wake up short at 9am.
-    """
+    """Waits for a premarket BUY to fill, then rests a SELL LIMIT at the target
+    for the quantity ACTUALLY filled, and keeps guarding it: if the position goes
+    to zero while the sell is still open, the sell is cancelled (a sell that
+    outlives its position fills into a SHORT). Runs on its own thread; if it
+    fails the position is exactly what it would have been without it."""
     try:
         tp_rounded = round_tick(tp_price)
         deadline = time.time() + TP_ARM_TIMEOUT
@@ -1870,10 +1634,8 @@ def arm_manual_take_profit(symbol, buy_order_id, tp_price, signal_type):
                 filled_qty = int(float(getattr(o, "filled_qty", 0) or 0))
             except (TypeError, ValueError):
                 filled_qty = 0
-            status = str(getattr(o, "status", "")).lower()
-            if any(k in status for k in ("canceled", "cancelled", "expired", "rejected")):
-                break
-            if "filled" in status and "partially" not in status:
+            status = _status_name(o)
+            if status in ("canceled", "cancelled", "expired", "rejected", "filled"):
                 break
 
         if filled_qty < 1:
@@ -1906,7 +1668,6 @@ def arm_manual_take_profit(symbol, buy_order_id, tp_price, signal_type):
             f"Order ID: {placed.id}"
         )
 
-        # --- GUARD ---------------------------------------------------------
         guard_until = time.time() + TP_GUARD_SECONDS
         while time.time() < guard_until:
             time.sleep(10.0)
@@ -1914,9 +1675,7 @@ def arm_manual_take_profit(symbol, buy_order_id, tp_price, signal_type):
                 st = _status_name(trading_client.get_order_by_id(placed.id))
             except Exception:
                 continue
-            # TERMINAL statuses only. A substring test treated PARTIALLY_FILLED
-            # as terminal and stopped the guard while the target was still
-            # resting — the orphaned-target protection then no longer ran.
+            # TERMINAL statuses only: PARTIALLY_FILLED must keep the guard running.
             if st in ("filled", "canceled", "cancelled", "expired", "rejected"):
                 if st == "filled":
                     send_alert(f"[TP] {symbol} [{signal_type}] target FILLED at ${tp_rounded}.")
@@ -1946,42 +1705,34 @@ def arm_manual_take_profit(symbol, buy_order_id, tp_price, signal_type):
 # ADD (scale-in)
 # ============================================================
 def adjust_add_size(qty, position, entry_limit, equity):
-    """Sizes an ADD: ADD_SIZE_FRACTION of the normal size, capped so the combined position stays inside
-    MAX_POSITION_PCT of equity. Returns (qty, note)."""
-    max_pos_pct = MAX_POSITION_PCT
+    """Sizes an ADD: ADD_SIZE_FRACTION of the normal size, capped so the combined
+    position stays inside MAX_POSITION_PCT of equity. Returns (qty, note)."""
     try:
         existing_qty = abs(int(float(position.qty)))
     except (TypeError, ValueError):
         existing_qty = 0
-    existing_value = 0.0
-    try:
-        existing_value = abs(float(getattr(position, "market_value", 0) or 0))
-    except (TypeError, ValueError):
-        existing_value = 0.0
+    existing_value = position_value(position)
     if existing_value <= 0:
         try:
             existing_value = existing_qty * float(position.current_price)
         except (TypeError, ValueError):
             existing_value = existing_qty * entry_limit
     scaled = int(qty * ADD_SIZE_FRACTION)
-    room_value = equity * (max_pos_pct / 100.0) - existing_value
+    room_value = equity * (MAX_POSITION_PCT / 100.0) - existing_value
     qty_room = int(room_value // entry_limit) if room_value > 0 else 0
     final = max(0, min(scaled, qty_room))
     note = (
         f"ADD: normal size {qty} x {ADD_SIZE_FRACTION:g} = {scaled} sh; position holds {existing_qty} sh "
-        f"(${existing_value:.2f}); cap {max_pos_pct:.0f}% of ${equity:.2f} leaves room for {qty_room} sh -> {final} sh"
+        f"(${existing_value:.2f}); cap {MAX_POSITION_PCT:.0f}% of ${equity:.2f} leaves room for {qty_room} sh -> {final} sh"
     )
     return final, note
 
 
 def arm_add_protection(symbol, buy_order_id, tp_price, stop_price, signal_type):
-    """Bracket-route ADD: waits for the add BUY to fill, then protects JUST the added shares.
-
-    The original bracket keeps protecting the original shares. The added shares get their own OCO (target + stop), so
-    the two together reserve exactly the position and neither starves the other of shares. If the OCO is refused, a
-    plain stop goes on instead. If that fails too, the alert says so and the Pine exit (which closes the WHOLE
-    position) and the EOD flatten are what protect the added shares.
-    """
+    """Bracket-route ADD: waits for the add BUY to fill, then protects JUST the
+    added shares with their own OCO (target + stop), falling back to a plain
+    stop. The original bracket keeps protecting the original shares. If both
+    fail the alert says so; the Pine exit and the EOD flatten still cover them."""
     try:
         deadline = time.time() + ADD_FILL_TIMEOUT
         filled_qty = 0
@@ -1997,16 +1748,12 @@ def arm_add_protection(symbol, buy_order_id, tp_price, stop_price, signal_type):
                 filled_qty = int(float(getattr(o, "filled_qty", 0) or 0))
             except (TypeError, ValueError):
                 filled_qty = 0
-            status = str(getattr(o, "status", "")).lower()
-            if any(k in status for k in ("canceled", "cancelled", "expired", "rejected")):
-                terminal = True
-                break
-            if "filled" in status and "partially" not in status:
+            if _status_name(o) in ("canceled", "cancelled", "expired", "rejected", "filled"):
                 terminal = True
                 break
 
         if not terminal:
-            # Still resting after the timeout: stop it from filling later at a stale price, then protect what filled.
+            # Still resting: stop it filling later at a stale price, then protect what filled.
             try:
                 retry_cancel_order(buy_order_id)
             except Exception as e:
@@ -2094,9 +1841,9 @@ def arm_add_protection(symbol, buy_order_id, tp_price, stop_price, signal_type):
 # NOT-TRADABLE RETRY
 # ============================================================
 def cancel_not_tradable_retry(symbol):
-    """Tells a pending not-tradable retry for this symbol to stop. True if one
-    was pending. Called by handle_exit: if the script has already given up on
-    the trade, a late retry must not open it."""
+    """Tells a pending retry for this symbol to stop. True if one was pending.
+    Called by handle_exit: a late retry must not open a trade the script has
+    already given up on."""
     with not_tradable_lock:
         if symbol in not_tradable_retrying:
             not_tradable_retrying.discard(symbol)
@@ -2105,16 +1852,10 @@ def cancel_not_tradable_retry(symbol):
 
 
 def not_tradable_retry_loop(data, symbol, signal_type):
-    """Background retry for an entry Alpaca refused as 'not tradable'.
-
-    Runs OUTSIDE order_lock and sleeps between attempts, so it never holds up
-    other webhooks. Each attempt is a complete pass through handle_entry, which
-    re-checks the window, volume floor, concurrency slot, position/add state,
-    duplicate guard and sizing — the retry cannot enter anything a fresh alert
-    would have been refused. It stops on the first outcome that is not
-    'still not tradable': success, or any other reject (window closed, slot
-    taken, position already open, duplicate from a re-fired alert, ...).
-    """
+    """Background retry for an entry Alpaca refused as 'not tradable'. Each
+    attempt is a complete pass through handle_entry, so every check (window,
+    volume floor, slot, position/add state, duplicate guard, sizing) is re-run;
+    the retry can never enter anything a fresh alert would have been refused."""
     deadline = time.time() + NOT_TRADABLE_RETRY_SECONDS
     attempt = 0
     try:
@@ -2159,12 +1900,8 @@ def not_tradable_retry_loop(data, symbol, signal_type):
 
 
 def handle_not_tradable(data, symbol, signal_type, err, in_retry):
-    """What to do when Alpaca refuses an entry as 'not tradable'.
-
-    First failure: record it as its own reject (NOT_TRADABLE, so it shows in
-    the daily summary instead of hiding in the generic [CRIT] pile) and start
-    the background retry. Failures inside the retry are quiet — the loop
-    reports the outcome once, at the end."""
+    """First failure: record NOT_TRADABLE as its own reject and start the
+    background retry. Failures inside the retry are quiet."""
     if in_retry:
         logger.info(f"[RETRY] {symbol} [{signal_type}] still not tradable — {err}")
         return NOT_TRADABLE_MSG, 503
@@ -2222,12 +1959,9 @@ def handle_entry(data, symbol, signal_type, start_time, in_retry=False):
     managed = str(data.get("managed", "")).lower()
     manual_mode = managed == "manual" or (stop_loss == 0 and take_profit == 0)
 
-    # PREMARKET IS ALWAYS THE MANUAL ROUTE. A bracket cannot be submitted
-    # before 09:30 under any circumstances, so a premarket payload carrying
-    # legs is not a request the broker could honour — it is a manual entry
-    # written by someone who had not hit that wall yet. Rather than refuse it,
-    # convert it. The take_profit is kept and still arms a real resting sell
-    # limit once the buy fills.
+    # Premarket is always the manual route: Alpaca cannot bracket before 09:30,
+    # so a premarket payload carrying legs is converted, not refused (CIGL, 14
+    # Oct). The take_profit is kept and still arms a resting sell limit.
     if PREMARKET_FORCE_MANUAL and not manual_mode and within_premarket_window():
         logger.info(
             f"[ROUTE] {symbol} [{signal_type}] arrived premarket with bracket legs "
@@ -2237,10 +1971,9 @@ def handle_entry(data, symbol, signal_type, start_time, in_retry=False):
         manual_mode = True
 
     if manual_mode:
-        # Never submitted on this route; zeroed so it cannot read as an order.
-        stop_loss = 0.0
+        stop_loss = 0.0   # never submitted on this route
 
-    # Whitelist first — a tag that is not being traded never reaches the broker.
+    # Whitelist first: a tag that is not being traded never reaches the broker.
     if not signal_allowed(signal_type, manual_mode):
         route = "manual/premarket" if manual_mode else "bracket/RTH"
         allowed = MANUAL_SIGNALS if manual_mode else BRACKET_SIGNALS
@@ -2251,13 +1984,7 @@ def handle_entry(data, symbol, signal_type, start_time, in_retry=False):
             sig=signal_type,
         )
 
-    # ---- ENTRY-BAR VOLUME FLOOR ---------------------------------------------
-    # Enforced HERE as well as in the Pine script, because a running TradingView
-    # alert holds a frozen copy of the script and may never have had the gate
-    # (NCPL and XLAB, 22 Oct). The reclaim bar's volume must arrive in the
-    # payload as "vol". With a floor set for this route, a missing vol is
-    # refused the same as a low one: an alert from an old script sends none,
-    # and the whole point is that it cannot trade ungated.
+    # ---- ENTRY-BAR VOLUME FLOOR (server-side copy) --------------------------
     route_label = "manual/premarket" if manual_mode else "bracket/RTH"
     vol_floor = MANUAL_MIN_ENTRY_VOLUME if manual_mode else MIN_ENTRY_VOLUME
 
@@ -2271,11 +1998,7 @@ def handle_entry(data, symbol, signal_type, start_time, in_retry=False):
 
     alert_min_vol = data.get("min_vol")
     script_ver = str(data.get("ver", "none"))
-
-    if bar_vol is None:
-        vol_txt = "not sent"
-    else:
-        vol_txt = f"{bar_vol:,.0f}"
+    vol_txt = "not sent" if bar_vol is None else f"{bar_vol:,.0f}"
     vol_note = (
         f" | vol={vol_txt} alert_floor={alert_min_vol if alert_min_vol is not None else 'not sent'} "
         f"server_floor={vol_floor:,.0f} ver={script_ver}"
@@ -2341,7 +2064,7 @@ def handle_entry(data, symbol, signal_type, start_time, in_retry=False):
             return reject("TP_LE_ENTRY", symbol, f"entry ({entry_limit}) must be below take_profit ({take_profit})",
                           sig=signal_type)
 
-        # Alpaca's absolute minimum gap. Widen rather than let the submit fail.
+        # Alpaca's absolute minimum gap (DCX, 24 Sep): widen rather than let the submit fail.
         if entry_limit - stop_loss < MIN_STOP_GAP:
             widened = round_tick(entry_limit - MIN_STOP_GAP)
             if widened <= 0:
@@ -2365,13 +2088,14 @@ def handle_entry(data, symbol, signal_type, start_time, in_retry=False):
                 sig=signal_type,
             )
 
-    # ---- ADD (scale-in): is this message an add to a real, open position? --------
+    # ---- ADD (scale-in): is this message an add to a real, open position? ----
     is_add = False
     add_position = None
     if ADD_ENABLED and str(data.get("add", "")).lower() in ("true", "1", "yes"):
         try:
             add_position = get_position(symbol)
         except Exception as e:
+            note_if_auth(e, "add position check")
             return reject("POSITION_CHECK_FAILED", symbol, f"could not verify position for an add: {e}",
                           http_status=500, log_level="error", sig=signal_type)
         if add_position is None:
@@ -2392,8 +2116,8 @@ def handle_entry(data, symbol, signal_type, start_time, in_retry=False):
 
     with order_lock:
         now = time.time()
-        global recent_signals
-        recent_signals = {k: t for k, t in recent_signals.items() if now - t < SIGNAL_DEDUPE_WINDOW_SECONDS}
+        for k in [k for k, t in recent_signals.items() if now - t >= SIGNAL_DEDUPE_WINDOW_SECONDS]:
+            recent_signals.pop(k, None)
         dedupe_key = (symbol, signal_type + ("_ADD" if is_add else ""))
         if recent_signals.get(dedupe_key) is not None:
             return reject("DUPLICATE", symbol, f"duplicate entry within {SIGNAL_DEDUPE_WINDOW_SECONDS}s",
@@ -2405,6 +2129,7 @@ def handle_entry(data, symbol, signal_type, start_time, in_retry=False):
                 return reject("CONCURRENCY_CAP", symbol,
                               f"{in_use}/{MAX_CONCURRENT_POSITIONS} slots in use", sig=signal_type)
         except Exception as e:
+            note_if_auth(e, "concurrency check")
             return reject("CONCURRENCY_CHECK_FAILED", symbol,
                           f"could not verify concurrency cap, rejecting for safety: {e}",
                           http_status=500, log_level="error", sig=signal_type)
@@ -2414,12 +2139,17 @@ def handle_entry(data, symbol, signal_type, start_time, in_retry=False):
             buying_power = float(account.buying_power)
             equity = float(account.equity)
         except Exception as e:
+            note_if_auth(e, "buying power check")
             return reject("BUYING_POWER_CHECK_FAILED", symbol,
                           f"could not check buying power, rejecting for safety: {e}",
                           http_status=500, log_level="error", sig=signal_type)
 
-        # SIZING. A percentage of account equity, from the size_pct the Pine
-        # script's dropdown sent. The stop plays no part in it.
+        if getattr(account, "trading_blocked", False) or getattr(account, "account_blocked", False):
+            return reject("ACCOUNT_BLOCKED", symbol,
+                          "Alpaca reports trading is blocked on this account — no order was sent",
+                          http_status=503, log_level="error", sig=signal_type)
+
+        # SIZING: a percentage of account equity from the script's size_pct.
         qty, size_note = size_position(entry_limit, data.get("size_pct"), buying_power, equity)
         logger.info(f"[SIZE] {symbol} [{signal_type}] {size_note}")
         if is_add:
@@ -2434,32 +2164,24 @@ def handle_entry(data, symbol, signal_type, start_time, in_retry=False):
 
         try:
             if is_add:
-                # An ADD is always a plain limit BUY. Protection for the added shares is attached after the fill.
+                # An ADD is a plain limit BUY; protection is attached after the fill.
                 order = LimitOrderRequest(
-                    symbol=symbol,
-                    qty=qty,
-                    side=OrderSide.BUY,
+                    symbol=symbol, qty=qty, side=OrderSide.BUY,
                     time_in_force=TimeInForce.DAY,
                     limit_price=round_tick(entry_limit),
                     extended_hours=manual_mode,
                 )
             elif manual_mode:
-                # PLAIN LIMIT, extended hours. Alpaca requires TIF=DAY for
-                # extended-hours orders and refuses bracket/OCO entirely
-                # outside regular hours, which is why there are no legs.
+                # Plain extended-hours LIMIT (TIF must be DAY; no legs).
                 order = LimitOrderRequest(
-                    symbol=symbol,
-                    qty=qty,
-                    side=OrderSide.BUY,
+                    symbol=symbol, qty=qty, side=OrderSide.BUY,
                     time_in_force=TimeInForce.DAY,
                     limit_price=round_tick(entry_limit),
                     extended_hours=True,
                 )
             else:
                 order = LimitOrderRequest(
-                    symbol=symbol,
-                    qty=qty,
-                    side=OrderSide.BUY,
+                    symbol=symbol, qty=qty, side=OrderSide.BUY,
                     time_in_force=TimeInForce.DAY,
                     limit_price=round_tick(entry_limit),
                     order_class=OrderClass.BRACKET,
@@ -2467,16 +2189,14 @@ def handle_entry(data, symbol, signal_type, start_time, in_retry=False):
                     stop_loss=StopLossRequest(stop_price=round_tick(stop_loss)),
                 )
 
-            # Recorded BEFORE the call: a submission that fails at the broker
-            # used to leave the key unset, so the same alert retrying seconds
-            # later produced a fresh attempt and another [CRIT]. DCX logged
-            # four identical failures in 20 seconds on 24 Sep.
+            # Recorded BEFORE the call, so a failing submit is not retried by the
+            # same alert seconds later as a fresh attempt (DCX: four [CRIT] in 20s).
             recent_signals[dedupe_key] = now
             submitted = trading_client.submit_order(order)
 
             if is_add:
-                # Deliberately NOT touching pending_signal_types, the manual flag, the remembered stop leg/price or the
-                # entry stats: the position, its owner and its stops are the original ones.
+                # Deliberately NOT touching the owner tag, manual flag, remembered
+                # stop leg/price or entry stats: the original position's.
                 with added_lock:
                     added_symbols.add(symbol)
                 latency_ms = (time.time() - start_time) * 1000
@@ -2487,8 +2207,7 @@ def handle_entry(data, symbol, signal_type, start_time, in_retry=False):
                     f"Status: {submitted.status} | Latency: {latency_ms:.1f}ms"
                 )
                 if manual_mode:
-                    tp_ok_add = MANUAL_TP and take_profit > 0 and take_profit > entry_limit
-                    if tp_ok_add:
+                    if MANUAL_TP and take_profit > 0 and take_profit > entry_limit:
                         threading.Thread(
                             target=arm_manual_take_profit,
                             args=(symbol, submitted.id, take_profit, signal_type),
@@ -2511,12 +2230,9 @@ def handle_entry(data, symbol, signal_type, start_time, in_retry=False):
                 mark_manual(symbol)
             else:
                 unmark_manual(symbol)
-                # Recorded BEFORE the leg can go missing — a cancelled leg
-                # takes its price with it, and without this the watchdog has
-                # nothing to re-arm at.
+                # Remember the stop price BEFORE the leg can go missing.
                 remember_stop_price(symbol, stop_loss)
-                captured = remember_stop_leg(symbol, submitted)
-                if captured is None:
+                if remember_stop_leg(symbol, submitted) is None:
                     logger.warning(
                         f"[LEG] {symbol} submit response contained no STOP leg — "
                         f"stop_update will have to fall back to scanning the order list"
@@ -2525,8 +2241,7 @@ def handle_entry(data, symbol, signal_type, start_time, in_retry=False):
             latency_ms = (time.time() - start_time) * 1000
             note = "" if abs(buying_power - equity) < 1.0 else f" [WARN: BP/equity {buying_power / equity:.2f}x]"
             if manual_mode:
-                # A target is OPTIONAL. No target still enters — you just
-                # manage the exit by hand, exactly as before.
+                # A target is OPTIONAL; with none you manage the exit by hand.
                 tp_ok = MANUAL_TP and take_profit > 0 and take_profit > entry_limit
                 if take_profit > 0 and not tp_ok:
                     logger.warning(
@@ -2559,12 +2274,12 @@ def handle_entry(data, symbol, signal_type, start_time, in_retry=False):
                 )
         except Exception as e:
             if is_not_tradable_error(e):
-                # The broker refused the SYMBOL, not the order. Release the
-                # dedupe key that was recorded before the submit, so neither a
-                # re-fired alert nor the retry thread is blocked as a
-                # DUPLICATE (which is what happened to the second AKAN alert).
+                # The broker refused the SYMBOL, not the order. Release the dedupe
+                # key so neither a re-fired alert nor the retry is blocked as a
+                # DUPLICATE (AKAN, 20 Nov).
                 recent_signals.pop(dedupe_key, None)
                 return handle_not_tradable(data, symbol, signal_type, e, in_retry)
+            note_if_auth(e, "order submit")
             send_alert(f"[CRIT] Failed to submit entry order for {symbol}: {e}")
             return "Order submission failed", 500
 
@@ -2575,8 +2290,8 @@ def handle_entry(data, symbol, signal_type, start_time, in_retry=False):
 # STOP UPDATE
 # ============================================================
 def handle_stop_update(data, symbol):
-    """Replaces the native stop leg's price. Pine has already decided the
-    level from TradingView data; this only moves the order."""
+    """Replaces the native stop leg's price. Pine has already decided the level;
+    this only moves the order (ratchet up only)."""
     sig = pending_signal_types.get(symbol)
 
     try:
@@ -2587,8 +2302,7 @@ def handle_stop_update(data, symbol):
 
     owned, why = owns_position(symbol, data)
     if not owned:
-        return reject("NOT_OWNER", symbol, f"stop_update to ${stop_price} ignored — {why}",
-                      sig=sig)
+        return reject("NOT_OWNER", symbol, f"stop_update to ${stop_price} ignored — {why}", sig=sig)
 
     if is_manual(symbol):
         return reject("MANUAL_POSITION", symbol,
@@ -2599,6 +2313,7 @@ def handle_stop_update(data, symbol):
     try:
         position = get_position(symbol)
     except Exception as e:
+        note_if_auth(e, "stop_update position check")
         return reject("POSITION_CHECK_FAILED", symbol, f"could not verify position: {e}",
                       http_status=500, log_level="error", sig=sig)
 
@@ -2611,6 +2326,7 @@ def handle_stop_update(data, symbol):
     try:
         stop_orders = get_stop_orders(symbol)
     except Exception as e:
+        note_if_auth(e, "stop_update order lookup")
         return reject("ORDER_LOOKUP_FAILED", symbol, f"could not list stop orders: {e}",
                       http_status=500, log_level="error", sig=sig)
 
@@ -2622,16 +2338,14 @@ def handle_stop_update(data, symbol):
     moved = 0
     for o in stop_orders:
         current_stop = float(o.stop_price)
-        # Ratchet up only. Pine already enforces this, but a replayed or
-        # out-of-order webhook must never loosen a stop.
+        # Ratchet up only: a replayed or out-of-order webhook must never loosen a stop.
         if stop_price <= current_stop:
             continue
         try:
             replaced = retry_replace_order(o.id, ReplaceOrderRequest(stop_price=stop_price))
             new_id = getattr(replaced, "id", None)
             if new_id is not None:
-                # A replace creates a NEW order id. Keep each stop's id in its own slot: the original bracket's leg, or
-                # one of the add-protection legs. Overwriting the wrong one would orphan a stop.
+                # A replace creates a NEW order id; keep each stop's id in its own slot.
                 with stop_leg_lock:
                     adds = add_stop_leg_ids.get(symbol, [])
                     idx = next((i for i, x in enumerate(adds) if str(x) == str(o.id)), None)
@@ -2639,10 +2353,8 @@ def handle_stop_update(data, symbol):
                         adds[idx] = new_id
                     else:
                         stop_leg_ids[symbol] = new_id
-            # Keep the re-arm price in step with the ratchet. If the leg
-            # vanishes after three trail moves, the watchdog must restore the
-            # CURRENT stop, not the one submitted at entry — restoring a stale
-            # entry-time stop would silently loosen it.
+            # Keep the re-arm price in step with the ratchet, so a vanished leg
+            # is restored at the CURRENT stop and never a stale entry-time one.
             remember_stop_price(symbol, stop_price)
             accepted = getattr(replaced, "stop_price", None)
             accepted_str = f"${float(accepted):.4f}" if accepted is not None else "unconfirmed"
@@ -2652,13 +2364,11 @@ def handle_stop_update(data, symbol):
             )
             moved += 1
         except Exception as e:
+            note_if_auth(e, "stop replace")
             send_alert(f"[CRIT] Failed to move stop for {symbol} to ${stop_price}: {e}")
             return "Stop replace failed", 500
 
     if moved == 0:
-        # Logged at INFO, not debug: silence here is indistinguishable from
-        # Pine never sending anything, which is exactly the ambiguity that
-        # made the trail impossible to verify.
         return reject("STOP_NOT_HIGHER", symbol,
                       f"requested ${stop_price} is not above the current stop — no change",
                       sig=sig)
@@ -2670,18 +2380,15 @@ def handle_stop_update(data, symbol):
 # EXIT
 # ============================================================
 def handle_exit(data, symbol):
-    """Closes the position. Exit messages for one symbol are SERIALISED: the
-    Pine script can send the same exit several times within a second (VWAV,
-    20 Nov), and concurrent copies cancelled each other's resting sells and
-    sized orders from a stale quantity."""
+    """Closes the position. Exit messages for one symbol are SERIALISED: the Pine
+    script can send the same exit several times within a second (VWAV, 20 Nov),
+    and concurrent copies cancelled each other's sells and sized orders from a
+    stale quantity."""
     with exit_lock_for(symbol):
         return _handle_exit_locked(data, symbol)
 
 
 def _handle_exit_locked(data, symbol):
-    """Closes the position at market. Legs are cancelled BEFORE the close —
-    closing while a bracket sibling still rests is what produced the AMIX
-    stray order."""
     reason = str(data.get("reason", "unspecified"))
     sig = pending_signal_types.get(symbol)
 
@@ -2690,10 +2397,7 @@ def _handle_exit_locked(data, symbol):
         return reject("NOT_OWNER", symbol, f"exit ({reason}) ignored — {why}",
                       sig=str(data.get("signal", "")).upper() or sig)
 
-    # The script has given up on this trade. If an entry for the symbol is
-    # still being retried after a 'not tradable' refusal, stop it now — a late
-    # retry would otherwise open a position the script already believes is
-    # closed, and nothing would ever send it an exit.
+    # The script has given up on this trade: stop any pending not-tradable retry.
     if cancel_not_tradable_retry(symbol):
         send_alert(
             f"[RETRY] {symbol} exit ({reason}) received while an entry was being retried after a "
@@ -2703,6 +2407,7 @@ def _handle_exit_locked(data, symbol):
     try:
         position = get_position(symbol)
     except Exception as e:
+        note_if_auth(e, "exit position check")
         return reject("POSITION_CHECK_FAILED", symbol, f"could not verify position: {e}",
                       http_status=500, log_level="error", sig=sig)
 
@@ -2731,10 +2436,9 @@ def _handle_exit_locked(data, symbol):
     except (TypeError, ValueError):
         exit_limit = 0.0
 
-    # ---- AN EXIT IS ALREADY WORKING (extended hours) ----------------------
+    # ---- AN EXIT IS ALREADY WORKING (extended hours) ----
     # A resting sell limit keeps working through partial fills, so a repeat of
-    # the same exit changes nothing and must NOT cancel it. Only a MORE
-    # AGGRESSIVE (lower) limit is worth replacing it for.
+    # the same exit must NOT cancel it; only a LOWER limit is worth replacing it.
     replacing = False
     if not in_regular:
         working = get_working_exit(symbol)
@@ -2764,7 +2468,7 @@ def _handle_exit_locked(data, symbol):
             f"({[str(o.id) for o in remaining]}); closing anyway rather than leaving the position open"
         )
 
-    # ---- REGULAR HOURS: market close, exactly as before -------------------
+    # ---- REGULAR HOURS: market close ----
     if in_regular:
         if close_position_with_retry(symbol, reason):
             unmark_manual(symbol)
@@ -2775,10 +2479,8 @@ def _handle_exit_locked(data, symbol):
             return "Success", 200
         return "Close failed", 500
 
-    # ---- OUTSIDE REGULAR HOURS: marketable sell limit ---------------------
-    # The price must come from the sender. The bot refuses to invent one: a
-    # sell limit priced from Alpaca's IEX quote on a thin small cap is how you
-    # end up with an order resting above the bid while you believe you are out.
+    # ---- OUTSIDE REGULAR HOURS: marketable sell limit ----
+    # The price must come from the sender; the bot refuses to invent one.
     if exit_limit <= 0:
         send_alert(
             f"[CRIT] {symbol} [{sig or '-'}] EXIT ({reason}) ARRIVED OUTSIDE REGULAR HOURS "
@@ -2790,9 +2492,7 @@ def _handle_exit_locked(data, symbol):
                       f"exit ({reason}) outside regular hours needs an exit_limit price",
                       sig=sig)
 
-    # Re-read the quantity AFTER the cancel. Cancelling a partly filled exit can
-    # change what is left, and selling a stale quantity is what produced
-    # "requested 51, available 12" on VWAV.
+    # Re-read the quantity AFTER the cancel (VWAV: "requested 51, available 12").
     try:
         fresh = get_position(symbol)
     except Exception as e:
@@ -2814,7 +2514,7 @@ def _handle_exit_locked(data, symbol):
     if want_qty < 1:
         if replacing:
             clear_active_exit(symbol, EXIT_REPLACING)
-        return reject("BAD_QTY", symbol, f"position qty unreadable ({qty})", sig=sig)
+        return reject("BAD_QTY", symbol, f"position qty unreadable or fractional ({qty})", sig=sig)
 
     if close_position_extended(symbol, want_qty, exit_limit, reason):
         return "Success", 200
@@ -2837,12 +2537,9 @@ def webhook():
 
     data = request.get_json(force=True, silent=True)
     if not data:
-        # Until now this discarded the body and said only "no/invalid JSON",
-        # which is why a week of these stayed unexplained. The body IS the
-        # diagnosis: an empty one means a TradingView alert whose message box
-        # is blank — i.e. its condition is not "Any alert() function call", so
-        # TradingView sends the box instead of the alert() payload. Anything
-        # else shows which sender is malformed.
+        # The body IS the diagnosis: an empty one means an alert whose message box
+        # is blank; plain text (e.g. a price alert) means a TradingView alert that
+        # is not built from the script is pointed at this webhook.
         raw = request.get_data(as_text=True) or ""
         preview = " ".join(raw.split())[:200]
         preview = re.sub(r'("secret"\s*:\s*")[^"]*(")', r"\1***\2", preview)
@@ -2852,12 +2549,12 @@ def webhook():
             f"'Any alert() function call'"
             if not preview else
             f"unparseable body ({len(raw)} bytes, content-type={request.headers.get('Content-Type', 'none')}) "
-            f"— first 200 chars: {preview}"
+            f"— first 200 chars: {preview} (a TradingView alert that is not built from the bot scripts "
+            f"has this webhook URL ticked)"
         )
         return reject("NO_JSON", "-", detail, http_status=400)
 
-    # FAIL CLOSED. `data.get("secret") != os.getenv("WEBHOOK_SECRET")` is False
-    # when BOTH are None, so an unset env var let every request in.
+    # FAIL CLOSED: `get("secret") != getenv(...)` is False when BOTH are None.
     expected_secret = os.getenv("WEBHOOK_SECRET") or ""
     if not expected_secret:
         return reject("BAD_SECRET", data.get("symbol", "-"),
@@ -2869,6 +2566,16 @@ def webhook():
     symbol = str(data.get("symbol", "UNKNOWN")).upper()
     msg_type = str(data.get("type", "entry")).lower()
     signal_type = str(data.get("signal", DEFAULT_SIGNAL_TAG)).upper()
+
+    # With the credentials refused nothing can be traded or managed; say so
+    # plainly instead of failing deep inside a handler.
+    if not auth_ok():
+        return reject(
+            "ALPACA_AUTH", symbol,
+            f"{msg_type} refused: Alpaca is rejecting the API credentials on the {MODE} endpoint "
+            f"(check LIVE_TRADING and the key pair). Nothing was sent to the broker",
+            http_status=503, log_level="error", sig=signal_type,
+        )
 
     if msg_type == "entry":
         return handle_entry(data, symbol, signal_type, start_time)
